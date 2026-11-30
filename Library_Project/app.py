@@ -26,6 +26,7 @@ Demo accounts:
 
 import functools
 import os
+import shutil
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -38,7 +39,15 @@ from werkzeug.security import check_password_hash, generate_password_hash
 # Configuration
 # --------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATABASE = os.path.join(BASE_DIR, "library.db")
+ORIGINAL_DB = os.path.join(BASE_DIR, "library.db")
+
+if os.environ.get("VERCEL"):
+    DATABASE = "/tmp/library.db"
+    if not os.path.exists(DATABASE) and os.path.exists(ORIGINAL_DB):
+        shutil.copy2(ORIGINAL_DB, DATABASE)
+else:
+    DATABASE = ORIGINAL_DB
+
 LOAN_DAYS = 14           # borrowing period
 AVG_SERVICE_MINUTES = 2  # used for wait-time estimates
 

@@ -41,15 +41,21 @@ from werkzeug.security import check_password_hash, generate_password_hash
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ORIGINAL_DB = os.path.join(BASE_DIR, "library.db")
+import psycopg2
+import psycopg2.extras
 
-if os.environ.get("VERCEL"):
-    DATABASE = "/tmp/library.db"
-    if not os.path.exists(DATABASE) and os.path.exists(ORIGINAL_DB):
-        shutil.copy2(ORIGINAL_DB, DATABASE)
-else:
-    DATABASE = ORIGINAL_DB
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is not set. Add your Supabase connection string "
+        "to .env locally, or to Vercel Environment Variables."
+    )
 
 LOAN_DAYS = 14           # borrowing period
 AVG_SERVICE_MINUTES = 2  # used for wait-time estimates

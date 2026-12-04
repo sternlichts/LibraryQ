@@ -6,7 +6,7 @@ A single-file Flask + SQLite web application.
 Features
   * Student / Librarian / Admin accounts (hashed passwords)
   * Book inventory: search, view availability, admin CRUD
-  * Book reservations (pending -> fulfilled / cancelled)
+  * Book reservations (pending -> ready -> fulfilled / cancelled / expired)
   * Virtual first-come-first-served queue for BORROW and RETURN transactions
   * Librarian dashboard: live queue monitor, serve / cancel entries,
     confirm reservations, overdue tracking, recent activity
@@ -25,9 +25,12 @@ Demo accounts:
 """
 
 import functools
+import hmac
 import os
+import secrets
 import shutil
 import sqlite3
+import time
 from datetime import datetime, timedelta
 
 from flask import (Flask, abort, flash, g, redirect, render_template,
@@ -54,14 +57,21 @@ AVG_SERVICE_MINUTES = 2  # used for wait-time estimates
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or "development-only-change-this-key",
+    SESSION_COOKIE_NAME="lqs_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    # Set COOKIE_SECURE=1 in production (HTTPS).
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
 )
 app.secret_key = app.config["SECRET_KEY"]
 RESERVATION_HOLD_HOURS = 48
 DASHBOARD_REFRESH_SECONDS = 15
+
+# Login throttling (in-memory; per-process. Good enough for a single-instance demo.)
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_ATTEMPTS = 5
+_login_attempts = {}  # username -> [timestamps]
 
 
 # --------------------------------------------------------------------------
@@ -73,6 +83,9 @@ def get_db():
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
         g.db.execute("PRAGMA busy_timeout = 15000")
+        # WAL reduces reader/writer contention.
+        g.db.execute("PRAGMA journal_mode = WAL")
+        g.db.execute("PRAGMA synchronous = NORMAL")
     return g.db
 
 
@@ -83,15 +96,19 @@ def close_db(_exc=None):
         db.close()
 
 
+# Fix #8: transactions is now created *before* queue_entries so the FK is
+# resolved cleanly. Added CHECK constraints (Fix #7) to keep availability,
+# statuses, and copy counts consistent at the DB layer.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     username      TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     full_name     TEXT NOT NULL,
-    student_id    TEXT,
-    email         TEXT,
-    role          TEXT NOT NULL DEFAULT 'student'   -- student | librarian | admin
+    student_id    TEXT UNIQUE,
+    email         TEXT UNIQUE,
+    role          TEXT NOT NULL DEFAULT 'student'
+                  CHECK (role IN ('student','librarian','admin'))
 );
 
 CREATE TABLE IF NOT EXISTS books (
@@ -100,30 +117,9 @@ CREATE TABLE IF NOT EXISTS books (
     title            TEXT NOT NULL,
     author           TEXT NOT NULL,
     category         TEXT,
-    total_copies     INTEGER NOT NULL DEFAULT 1,
+    total_copies     INTEGER NOT NULL DEFAULT 1 CHECK (total_copies >= 1),
     available_copies INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS reservations (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    status     TEXT NOT NULL DEFAULT 'pending',   -- pending | ready | fulfilled | cancelled | expired
-    created_at TEXT NOT NULL,
-    ready_at TEXT,
-    expires_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS queue_entries (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    book_id        INTEGER REFERENCES books(id) ON DELETE SET NULL,
-    transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
-    action         TEXT NOT NULL,                 -- borrow | return
-    status         TEXT NOT NULL DEFAULT 'waiting', -- waiting | done | cancelled
-    created_at     TEXT NOT NULL,
-    served_at      TEXT,
-    served_by      INTEGER REFERENCES users(id)
+                     CHECK (available_copies >= 0 AND available_copies <= total_copies)
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -133,7 +129,32 @@ CREATE TABLE IF NOT EXISTS transactions (
     borrow_date TEXT NOT NULL,
     due_date    TEXT NOT NULL,
     return_date TEXT,
-    status      TEXT NOT NULL DEFAULT 'borrowed'  -- borrowed | returned | overdue
+    status      TEXT NOT NULL DEFAULT 'borrowed'
+                CHECK (status IN ('borrowed','returned','overdue'))
+);
+
+CREATE TABLE IF NOT EXISTS reservations (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending','ready','fulfilled','cancelled','expired')),
+    created_at TEXT NOT NULL,
+    ready_at   TEXT,
+    expires_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS queue_entries (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    book_id        INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    action         TEXT NOT NULL CHECK (action IN ('borrow','return')),
+    status         TEXT NOT NULL DEFAULT 'waiting'
+                   CHECK (status IN ('waiting','done','cancelled')),
+    created_at     TEXT NOT NULL,
+    served_at      TEXT,
+    served_by      INTEGER REFERENCES users(id)
 );
 """
 
@@ -144,6 +165,19 @@ def now_iso():
 
 def today_iso():
     return datetime.now().date().isoformat()
+
+
+def parse_int(value, default=None, min_val=None, max_val=None):
+    """Fix #20: robust integer parsing for form inputs."""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    if min_val is not None and n < min_val:
+        return default
+    if max_val is not None and n > max_val:
+        return default
+    return n
 
 
 def refresh_overdue(db):
@@ -173,9 +207,7 @@ def humanize_since(iso_string):
     return f"{hours // 24} day(s)"
 
 
-
 def csrf_token():
-    import secrets
     token = session.get("_csrf_token")
     if not token:
         token = secrets.token_urlsafe(32)
@@ -191,7 +223,6 @@ def inject_csrf_token():
 @app.before_request
 def security_checks():
     if request.method == "POST":
-        import hmac
         expected = session.get("_csrf_token", "")
         supplied = request.form.get("_csrf_token", "")
         if not expected or not supplied or not hmac.compare_digest(expected, supplied):
@@ -204,7 +235,20 @@ def security_checks():
         if user is None:
             session.clear()
         else:
-            session.update(username=user["username"], full_name=user["full_name"], role=user["role"])
+            session.update(
+                username=user["username"],
+                full_name=user["full_name"],
+                role=user["role"],
+            )
+
+
+# Fix #12: baseline security headers.
+@app.after_request
+def set_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 def active_loan_exists(db, user_id, book_id):
@@ -218,7 +262,9 @@ def allocate_reservations(db, book_id):
     """Allocate available copies to the oldest eligible reservations."""
     allocated = []
     while True:
-        stock = db.execute("SELECT available_copies FROM books WHERE id=?", (book_id,)).fetchone()
+        stock = db.execute(
+            "SELECT available_copies FROM books WHERE id=?", (book_id,)
+        ).fetchone()
         if not stock or stock["available_copies"] < 1:
             break
         candidate = db.execute(
@@ -239,7 +285,8 @@ def allocate_reservations(db, book_id):
         if changed.rowcount != 1:
             break
         ready = now_iso()
-        expiry = (datetime.now() + timedelta(hours=RESERVATION_HOLD_HOURS)).isoformat(timespec="seconds")
+        expiry = (datetime.now() + timedelta(hours=RESERVATION_HOLD_HOURS)
+                  ).isoformat(timespec="seconds")
         db.execute(
             "UPDATE reservations SET status='ready',ready_at=?,expires_at=? "
             "WHERE id=? AND status='pending'", (ready, expiry, candidate["id"])
@@ -248,6 +295,8 @@ def allocate_reservations(db, book_id):
     return allocated
 
 
+# Fix #1: no longer walks every book. Only books with pending reservations
+# (or books whose holds just expired) are processed.
 def refresh_reservations(db):
     """Expire holds, return their copies to stock, then allocate in FCFS order."""
     expired = db.execute(
@@ -256,14 +305,17 @@ def refresh_reservations(db):
     ).fetchall()
     affected = set()
     for item in expired:
-        db.execute("UPDATE reservations SET status='expired' WHERE id=?", (item["id"],))
+        db.execute("UPDATE reservations SET status='expired' WHERE id=?",
+                   (item["id"],))
         db.execute(
-            "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) WHERE id=?",
-            (item["book_id"],)
+            "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
+            "WHERE id=?", (item["book_id"],)
         )
         affected.add(item["book_id"])
-    book_ids = {r["id"] for r in db.execute("SELECT id FROM books")}
-    for book_id in book_ids | affected:
+    pending_ids = {r["book_id"] for r in db.execute(
+        "SELECT DISTINCT book_id FROM reservations WHERE status='pending'"
+    )}
+    for book_id in pending_ids | affected:
         allocate_reservations(db, book_id)
 
 
@@ -271,8 +323,11 @@ def init_db():
     """Create tables and seed demo data on first run."""
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
+    # Fix #24: enable FKs during init as well.
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
-    reservation_columns = {row["name"] for row in conn.execute("PRAGMA table_info(reservations)")}
+    reservation_columns = {row["name"] for row in conn.execute(
+        "PRAGMA table_info(reservations)")}
     if "ready_at" not in reservation_columns:
         conn.execute("ALTER TABLE reservations ADD COLUMN ready_at TEXT")
     if "expires_at" not in reservation_columns:
@@ -356,6 +411,21 @@ def role_required(*roles):
 
 
 # --------------------------------------------------------------------------
+# Login throttling helpers
+# --------------------------------------------------------------------------
+def _login_rate_limited(username):
+    now = time.time()
+    cutoff = now - LOGIN_WINDOW_SECONDS
+    attempts = [t for t in _login_attempts.get(username, []) if t > cutoff]
+    _login_attempts[username] = attempts
+    return len(attempts) >= LOGIN_MAX_ATTEMPTS
+
+
+def _record_login_attempt(username):
+    _login_attempts.setdefault(username, []).append(time.time())
+
+
+# --------------------------------------------------------------------------
 # Authentication routes
 # --------------------------------------------------------------------------
 @app.route("/")
@@ -365,6 +435,11 @@ def home():
     if session.get("role") in ("librarian", "admin"):
         return redirect(url_for("librarian_dashboard"))
     return redirect(url_for("books"))
+
+
+@app.route("/healthz")
+def healthz():
+    return {"status": "ok"}
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -390,6 +465,12 @@ def register():
         elif db.execute("SELECT 1 FROM users WHERE username=?",
                         (username,)).fetchone():
             flash("That username is already taken.", "error")
+        elif email and db.execute("SELECT 1 FROM users WHERE email=?",
+                                  (email,)).fetchone():
+            flash("That email address is already registered.", "error")
+        elif student_id and db.execute("SELECT 1 FROM users WHERE student_id=?",
+                                       (student_id,)).fetchone():
+            flash("That student ID is already registered.", "error")
         else:
             db.execute(
                 "INSERT INTO users(username, password_hash, full_name, student_id, email, role) "
@@ -407,17 +488,23 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+        if _login_rate_limited(username):
+            flash("Too many login attempts. Please wait a few minutes.", "error")
+            return render_template("login.html")
         db = get_db()
         user = db.execute("SELECT * FROM users WHERE username=?",
                           (username,)).fetchone()
         if user and check_password_hash(user["password_hash"], password):
+            _login_attempts.pop(username, None)
             session.clear()
+            session.permanent = True  # Fix #2
             session["user_id"] = user["id"]
             session["username"] = user["username"]
             session["full_name"] = user["full_name"]
             session["role"] = user["role"]
             flash(f"Welcome back, {user['full_name']}!", "success")
             return redirect(url_for("home"))
+        _record_login_attempt(username)
         flash("Invalid username or password.", "error")
     return render_template("login.html")
 
@@ -437,10 +524,12 @@ def logout():
 def books():
     query = request.args.get("q", "").strip()
     db = get_db()
+    # Fix #9: count both pending and ready holds.
     sql = """
         SELECT b.*,
                (SELECT COUNT(*) FROM reservations r
-                WHERE r.book_id = b.id AND r.status = 'pending') AS pending_reservations
+                WHERE r.book_id = b.id AND r.status IN ('pending','ready')
+               ) AS pending_reservations
         FROM books b
     """
     params = []
@@ -461,17 +550,26 @@ def book_detail(book_id):
     book = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
     if book is None:
         abort(404)
+    # Fix #9: include ready holds in the count.
     pending = db.execute(
-        "SELECT COUNT(*) AS c FROM reservations WHERE book_id=? AND status='pending'",
+        "SELECT COUNT(*) AS c FROM reservations WHERE book_id=? AND status IN ('pending','ready')",
         (book_id,)).fetchone()["c"]
     waiting = db.execute(
         """SELECT q.*, u.full_name FROM queue_entries q
            JOIN users u ON u.id = q.user_id
            WHERE q.book_id=? AND q.action='borrow' AND q.status='waiting'
            ORDER BY q.created_at, q.id""", (book_id,)).fetchall()
+    # Fix #15: hide other students' names from non-staff viewers.
+    is_staff = session.get("role") in ("librarian", "admin")
+    queue = []
+    for i, row in enumerate(waiting, 1):
+        item = dict(row)
+        if not is_staff:
+            item["full_name"] = f"Student #{i}"
+        queue.append(item)
     return render_template("book_detail.html", book=book,
-                           pending_reservations=pending, queue=waiting,
-                           queue_len=len(waiting))
+                           pending_reservations=pending, queue=queue,
+                           queue_len=len(queue))
 
 
 def queue_position(db, entry):
@@ -484,8 +582,8 @@ def queue_position(db, entry):
             (entry["book_id"], entry["created_at"], entry["created_at"], entry["id"])
         ).fetchone()["c"]
         reservations = db.execute(
-            "SELECT COUNT(*) AS c FROM reservations WHERE book_id=? AND status IN ('pending','ready')",
-            (entry["book_id"],)
+            "SELECT COUNT(*) AS c FROM reservations WHERE book_id=? "
+            "AND status IN ('pending','ready')", (entry["book_id"],)
         ).fetchone()["c"]
         return ahead + 1, reservations
     ahead = db.execute(
@@ -508,18 +606,18 @@ def next_pending_reservation(db, book_id):
     ).fetchone()
 
 
+# Fix #22: validate before BEGIN so abort() cannot land inside the transaction.
 @app.post("/books/<int:book_id>/reserve")
 @login_required
 def reserve(book_id):
     db = get_db()
+    book = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+    if book is None:
+        abort(404)
+    uid = session["user_id"]
     try:
         db.execute("BEGIN IMMEDIATE")
         refresh_reservations(db)
-        book = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        if book is None:
-            db.rollback()
-            abort(404)
-        uid = session["user_id"]
         duplicate = db.execute(
             "SELECT 1 FROM reservations WHERE book_id=? AND user_id=? "
             "AND status IN ('pending','ready')", (book_id, uid)
@@ -539,8 +637,8 @@ def reserve(book_id):
             flash("You are already in the borrow queue for this book.", "info")
         else:
             db.execute(
-                "INSERT INTO reservations(book_id,user_id,status,created_at) VALUES (?,?,'pending',?)",
-                (book_id, uid, now_iso())
+                "INSERT INTO reservations(book_id,user_id,status,created_at) "
+                "VALUES (?,?,'pending',?)", (book_id, uid, now_iso())
             )
             allocate_reservations(db, book_id)
             status = db.execute(
@@ -549,9 +647,11 @@ def reserve(book_id):
             ).fetchone()["status"]
             db.commit()
             if status == "ready":
-                flash(f"{book['title']} is ready for pickup. Collect within {RESERVATION_HOLD_HOURS} hours.", "success")
+                flash(f"{book['title']} is ready for pickup. Collect within "
+                      f"{RESERVATION_HOLD_HOURS} hours.", "success")
             else:
-                flash(f"Reservation placed for {book['title']}; it will be allocated when stock is available.", "success")
+                flash(f"Reservation placed for {book['title']}; it will be "
+                      f"allocated when stock is available.", "success")
     except Exception:
         db.rollback()
         raise
@@ -571,45 +671,57 @@ def queue_join():
         db.execute("BEGIN IMMEDIATE")
         if action == "borrow":
             book_id = request.form.get("book_id", type=int)
-            book = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+            book = db.execute("SELECT * FROM books WHERE id=?",
+                              (book_id,)).fetchone()
             if book is None:
-                db.rollback(); flash("Book not found.", "error")
+                db.rollback()
+                flash("Book not found.", "error")
                 return redirect(url_for("books"))
             duplicate = db.execute(
-                "SELECT 1 FROM queue_entries WHERE user_id=? AND action='borrow' AND book_id=? AND status='waiting'",
+                "SELECT 1 FROM queue_entries WHERE user_id=? AND action='borrow' "
+                "AND book_id=? AND status='waiting'",
                 (user_id, book_id)).fetchone()
-            active_loan = db.execute(
-                "SELECT 1 FROM transactions WHERE user_id=? AND book_id=? AND status IN ('borrowed','overdue')",
+            # Fix #17: reuse the shared helper.
+            active_loan = active_loan_exists(db, user_id, book_id)
+            # Fix #18: also block when a ready hold exists.
+            active_hold = db.execute(
+                "SELECT 1 FROM reservations WHERE user_id=? AND book_id=? "
+                "AND status IN ('pending','ready')",
                 (user_id, book_id)).fetchone()
-            pending_reservation = db.execute(
-                "SELECT 1 FROM reservations WHERE user_id=? AND book_id=? AND status='pending'",
-                (user_id, book_id)).fetchone()
-            if duplicate or active_loan or pending_reservation:
+            if duplicate or active_loan or active_hold:
                 db.rollback()
-                flash("You are already queued, have this book on loan, or have a pending reservation.", "info")
+                flash("You are already queued, have this book on loan, "
+                      "or have an active reservation.", "info")
                 return redirect(url_for("book_detail", book_id=book_id))
             db.execute(
-                "INSERT INTO queue_entries(user_id,book_id,action,status,created_at) VALUES (?,?,?,'waiting',?)",
+                "INSERT INTO queue_entries(user_id,book_id,action,status,created_at) "
+                "VALUES (?,?,?,'waiting',?)",
                 (user_id, book_id, "borrow", now_iso()))
             db.commit()
-            flash(f"You joined the borrow queue for “{book['title']}”. Your position is calculated within this book's queue; reservations are served first.", "success")
+            flash(f"You joined the borrow queue for “{book['title']}”. "
+                  "Reservations are served first.", "success")
             return redirect(url_for("my_queue"))
 
         transaction_id = request.form.get("transaction_id", type=int)
         tx = db.execute(
-            "SELECT * FROM transactions WHERE id=? AND user_id=? AND status IN ('borrowed','overdue')",
+            "SELECT * FROM transactions WHERE id=? AND user_id=? "
+            "AND status IN ('borrowed','overdue')",
             (transaction_id, user_id)).fetchone()
         if tx is None:
-            db.rollback(); flash("That borrowed book could not be found.", "error")
+            db.rollback()
+            flash("That borrowed book could not be found.", "error")
             return redirect(url_for("my_queue"))
         duplicate = db.execute(
-            "SELECT 1 FROM queue_entries WHERE user_id=? AND action='return' AND transaction_id=? AND status='waiting'",
+            "SELECT 1 FROM queue_entries WHERE user_id=? AND action='return' "
+            "AND transaction_id=? AND status='waiting'",
             (user_id, transaction_id)).fetchone()
         if duplicate:
-            db.rollback(); flash("You are already in the return queue for this book.", "info")
+            db.rollback()
+            flash("You are already in the return queue for this book.", "info")
             return redirect(url_for("my_queue"))
         db.execute(
-            "INSERT INTO queue_entries(user_id,book_id,transaction_id,action,status,created_at) VALUES (?,?,?,'return','waiting',?)",
+            "INSERT INTO queue_entries(user_id,book_id,transaction_id,action,status,created_at) "
+            "VALUES (?,?,?,'return','waiting',?)",
             (user_id, tx["book_id"], transaction_id, now_iso()))
         db.commit()
         flash("You joined the return queue.", "success")
@@ -618,24 +730,32 @@ def queue_join():
         raise
     return redirect(url_for("my_queue"))
 
+
 @app.post("/queue/<int:entry_id>/cancel")
 @login_required
 def queue_cancel(entry_id):
     db = get_db()
     try:
         db.execute("BEGIN IMMEDIATE")
-        entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'", (entry_id,)).fetchone()
+        entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'",
+                           (entry_id,)).fetchone()
         if entry is None:
-            db.rollback(); flash("That queue entry is no longer waiting.", "error")
-        elif entry["user_id"] != session["user_id"] and session.get("role") not in ("librarian", "admin"):
-            db.rollback(); flash("You are not allowed to cancel that entry.", "error")
+            db.rollback()
+            flash("That queue entry is no longer waiting.", "error")
+        elif (entry["user_id"] != session["user_id"]
+              and session.get("role") not in ("librarian", "admin")):
+            db.rollback()
+            flash("You are not allowed to cancel that entry.", "error")
         else:
-            db.execute("UPDATE queue_entries SET status='cancelled' WHERE id=? AND status='waiting'", (entry_id,))
-            db.commit(); flash("Queue entry cancelled.", "info")
+            db.execute("UPDATE queue_entries SET status='cancelled' "
+                       "WHERE id=? AND status='waiting'", (entry_id,))
+            db.commit()
+            flash("Queue entry cancelled.", "info")
     except Exception:
         db.rollback()
         raise
     return redirect(request.referrer or url_for("home"))
+
 
 @app.route("/my/queue")
 @login_required
@@ -653,16 +773,23 @@ def my_queue():
             item = dict(row)
             item["position"], reservations_ahead = queue_position(db, row)
             item["reservations_ahead"] = reservations_ahead
-            item["eta"] = f"~{((item['position'] - 1) + reservations_ahead) * AVG_SERVICE_MINUTES} min"
+            item["eta"] = (
+                f"~{((item['position'] - 1) + reservations_ahead) * AVG_SERVICE_MINUTES} min"
+            )
             my_entries.append(item)
     reservations = db.execute(
         """SELECT r.*,b.title,b.author FROM reservations r JOIN books b ON b.id=r.book_id
-           WHERE r.user_id=? ORDER BY r.created_at DESC,r.id DESC""", (session["user_id"],)).fetchall()
+           WHERE r.user_id=? ORDER BY r.created_at DESC,r.id DESC""",
+        (session["user_id"],)).fetchall()
     transactions = db.execute(
         """SELECT t.*,b.title FROM transactions t JOIN books b ON b.id=t.book_id
-           WHERE t.user_id=? ORDER BY t.borrow_date DESC,t.id DESC""", (session["user_id"],)).fetchall()
-    return render_template("my_queue.html", my_entries=my_entries, reservations=reservations,
-                           transactions=transactions, queue_len=len(waiting), today=today_iso())
+           WHERE t.user_id=? ORDER BY t.borrow_date DESC,t.id DESC""",
+        (session["user_id"],)).fetchall()
+    return render_template("my_queue.html", my_entries=my_entries,
+                           reservations=reservations,
+                           transactions=transactions, queue_len=len(waiting),
+                           today=today_iso())
+
 
 @app.route("/librarian")
 @role_required("librarian", "admin")
@@ -686,32 +813,53 @@ def librarian_dashboard():
         item["position"], reservations_ahead = queue_position(db, row)
         item["reservations_ahead"] = reservations_ahead
         item["waiting_for"] = humanize_since(row["created_at"])
-        item["eta"] = f"~{((item['position'] - 1) + reservations_ahead) * AVG_SERVICE_MINUTES} min"
-        item["blocked_by_reservation"] = row["action"] == "borrow" and reservations_ahead > 0
+        item["eta"] = (
+            f"~{((item['position'] - 1) + reservations_ahead) * AVG_SERVICE_MINUTES} min"
+        )
+        item["blocked_by_reservation"] = (row["action"] == "borrow"
+                                          and reservations_ahead > 0)
         if item["blocked_by_reservation"]:
             item["waiting_reason"] = f"{reservations_ahead} reservation(s) have priority"
         elif row["action"] == "borrow":
-            stock = db.execute("SELECT available_copies FROM books WHERE id=?", (row["book_id"],)).fetchone()
-            item["waiting_reason"] = "Waiting for an available copy" if not stock or stock["available_copies"] < 1 else "Ready for librarian"
+            stock = db.execute(
+                "SELECT available_copies FROM books WHERE id=?",
+                (row["book_id"],)).fetchone()
+            item["waiting_reason"] = (
+                "Waiting for an available copy"
+                if not stock or stock["available_copies"] < 1
+                else "Ready for librarian"
+            )
         else:
             item["waiting_reason"] = "Waiting for return processing"
         queue.append(item)
     reservations = db.execute(
         """SELECT r.*,b.title,u.full_name,u.student_id FROM reservations r
            JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.user_id
-           WHERE r.status IN ('pending','ready') ORDER BY CASE r.status WHEN 'ready' THEN 0 ELSE 1 END,r.created_at,r.id""").fetchall()
+           WHERE r.status IN ('pending','ready')
+           ORDER BY CASE r.status WHEN 'ready' THEN 0 ELSE 1 END,
+                    r.created_at,r.id""").fetchall()
     recent = db.execute(
-        """SELECT t.*,b.title,u.full_name FROM transactions t JOIN books b ON b.id=t.book_id
-           JOIN users u ON u.id=t.user_id ORDER BY t.borrow_date DESC,t.id DESC LIMIT 15""").fetchall()
+        """SELECT t.*,b.title,u.full_name FROM transactions t
+           JOIN books b ON b.id=t.book_id JOIN users u ON u.id=t.user_id
+           ORDER BY t.borrow_date DESC,t.id DESC LIMIT 15""").fetchall()
     stats = {
         "titles": db.execute("SELECT COUNT(*) AS c FROM books").fetchone()["c"],
-        "available": db.execute("SELECT COALESCE(SUM(available_copies),0) AS c FROM books").fetchone()["c"],
-        "borrowed": db.execute("SELECT COUNT(*) AS c FROM transactions WHERE status IN ('borrowed','overdue')").fetchone()["c"],
-        "overdue": db.execute("SELECT COUNT(*) AS c FROM transactions WHERE status='overdue'").fetchone()["c"],
-        "waiting": len(queue), "reservations": len(reservations),
+        "available": db.execute(
+            "SELECT COALESCE(SUM(available_copies),0) AS c FROM books").fetchone()["c"],
+        "borrowed": db.execute(
+            "SELECT COUNT(*) AS c FROM transactions WHERE status IN ('borrowed','overdue')"
+        ).fetchone()["c"],
+        "overdue": db.execute(
+            "SELECT COUNT(*) AS c FROM transactions WHERE status='overdue'").fetchone()["c"],
+        # Fix #6: report the whole queue length, not the filtered view.
+        "waiting": len(waiting),
+        "reservations": len(reservations),
     }
     return render_template("librarian.html", queue=queue, reservations=reservations,
-                           stats=stats, recent=recent, today=today_iso(), queue_filter=queue_filter, refresh_seconds=DASHBOARD_REFRESH_SECONDS)
+                           stats=stats, recent=recent, today=today_iso(),
+                           queue_filter=queue_filter,
+                           refresh_seconds=DASHBOARD_REFRESH_SECONDS)
+
 
 @app.post("/librarian/queue/<int:entry_id>/serve")
 @role_required("librarian", "admin")
@@ -719,77 +867,103 @@ def serve_queue(entry_id):
     db = get_db()
     try:
         db.execute("BEGIN IMMEDIATE")
-        entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'", (entry_id,)).fetchone()
+        # Fix #21: refresh holds before branching so returns also see expiries.
+        refresh_reservations(db)
+        entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'",
+                           (entry_id,)).fetchone()
         if entry is None:
-            db.rollback(); flash("That queue entry is no longer waiting.", "error")
+            db.rollback()
+            flash("That queue entry is no longer waiting.", "error")
             return redirect(url_for("librarian_dashboard"))
         if entry["action"] == "borrow":
             first = db.execute(
-                """SELECT id FROM queue_entries WHERE status='waiting' AND action='borrow' AND book_id=?
+                """SELECT id FROM queue_entries WHERE status='waiting'
+                   AND action='borrow' AND book_id=?
                    ORDER BY created_at,id LIMIT 1""", (entry["book_id"],)).fetchone()
         else:
             first = db.execute(
-                "SELECT id FROM queue_entries WHERE status='waiting' AND action='return' ORDER BY created_at,id LIMIT 1").fetchone()
+                "SELECT id FROM queue_entries WHERE status='waiting' "
+                "AND action='return' ORDER BY created_at,id LIMIT 1").fetchone()
         if first is None or first["id"] != entry_id:
-            db.rollback(); flash("Serve the oldest request in this queue first.", "error")
+            db.rollback()
+            flash("Serve the oldest request in this queue first.", "error")
             return redirect(url_for("librarian_dashboard"))
         now = datetime.now()
         if entry["action"] == "borrow":
-            book = db.execute("SELECT * FROM books WHERE id=?", (entry["book_id"],)).fetchone()
+            book = db.execute("SELECT * FROM books WHERE id=?",
+                              (entry["book_id"],)).fetchone()
             if book is None:
-                db.rollback(); flash("The requested book no longer exists.", "error")
+                db.rollback()
+                flash("The requested book no longer exists.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            refresh_reservations(db)
             reservation = next_pending_reservation(db, book["id"])
             if reservation:
-                db.rollback(); flash("A pending reservation has priority for this book. Process the oldest eligible reservation first.", "error")
+                db.rollback()
+                flash("A pending reservation has priority for this book. "
+                      "Process the oldest eligible reservation first.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            active = db.execute(
-                "SELECT 1 FROM transactions WHERE user_id=? AND book_id=? AND status IN ('borrowed','overdue')",
-                (entry["user_id"], book["id"])).fetchone()
-            if active:
-                db.rollback(); flash("This student already has an active loan. Cancel the duplicate queue entry.", "error")
+            if active_loan_exists(db, entry["user_id"], book["id"]):
+                db.rollback()
+                flash("This student already has an active loan. "
+                      "Cancel the duplicate queue entry.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            updated = db.execute("UPDATE books SET available_copies=available_copies-1 WHERE id=? AND available_copies>0", (book["id"],))
+            updated = db.execute(
+                "UPDATE books SET available_copies=available_copies-1 "
+                "WHERE id=? AND available_copies>0", (book["id"],))
             if updated.rowcount != 1:
-                db.rollback(); flash("No copy is available. The student keeps their place.", "error")
+                db.rollback()
+                flash("No copy is available. The student keeps their place.", "error")
                 return redirect(url_for("librarian_dashboard"))
             due_date = (now + timedelta(days=LOAN_DAYS)).date().isoformat()
-            db.execute("INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) VALUES (?,?,?,?,'borrowed')",
-                       (book["id"], entry["user_id"], now.date().isoformat(), due_date))
+            db.execute(
+                "INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) "
+                "VALUES (?,?,?,?,'borrowed')",
+                (book["id"], entry["user_id"], now.date().isoformat(), due_date))
             message = f"Borrow served — “{book['title']}” issued (due {due_date})."
         elif entry["action"] == "return":
             tx = db.execute(
                 """SELECT t.*,b.title FROM transactions t JOIN books b ON b.id=t.book_id
-                   WHERE t.id=? AND t.user_id=?""", (entry["transaction_id"], entry["user_id"])).fetchone()
+                   WHERE t.id=? AND t.user_id=?""",
+                (entry["transaction_id"], entry["user_id"])).fetchone()
             if tx is None or tx["status"] not in ("borrowed", "overdue"):
-                db.rollback(); flash("The linked borrowing record is invalid or already returned.", "error")
+                db.rollback()
+                flash("The linked borrowing record is invalid or already returned.", "error")
                 return redirect(url_for("librarian_dashboard"))
             updated = db.execute(
-                "UPDATE transactions SET status='returned',return_date=? WHERE id=? AND user_id=? AND status IN ('borrowed','overdue')",
+                "UPDATE transactions SET status='returned',return_date=? "
+                "WHERE id=? AND user_id=? AND status IN ('borrowed','overdue')",
                 (now.date().isoformat(), tx["id"], entry["user_id"]))
             if updated.rowcount != 1:
-                db.rollback(); flash("This return has already been processed.", "error")
+                db.rollback()
+                flash("This return has already been processed.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            db.execute("UPDATE books SET available_copies=MIN(available_copies+1,total_copies) WHERE id=?", (tx["book_id"],))
+            db.execute(
+                "UPDATE books SET available_copies=MIN(available_copies+1,total_copies) "
+                "WHERE id=?", (tx["book_id"],))
             allocate_reservations(db, tx["book_id"])
             reservation = next_pending_reservation(db, tx["book_id"])
             message = f"Return served — “{tx['title']}” is back."
             if reservation:
-                message += " A pending reservation now has priority for this copy; fulfil it before ordinary borrowing."
+                message += (" A pending reservation now has priority for this copy; "
+                            "fulfil it before ordinary borrowing.")
         else:
-            db.rollback(); abort(400)
+            db.rollback()
+            abort(400)
         updated = db.execute(
-            "UPDATE queue_entries SET status='done',served_at=?,served_by=? WHERE id=? AND status='waiting'",
-            (now.isoformat(timespec='seconds'), session["user_id"], entry_id))
+            "UPDATE queue_entries SET status='done',served_at=?,served_by=? "
+            "WHERE id=? AND status='waiting'",
+            (now.isoformat(timespec="seconds"), session["user_id"], entry_id))
         if updated.rowcount != 1:
-            db.rollback(); flash("Queue entry changed before it could be served.", "error")
+            db.rollback()
+            flash("Queue entry changed before it could be served.", "error")
             return redirect(url_for("librarian_dashboard"))
-        db.commit(); flash(message, "success")
+        db.commit()
+        flash(message, "success")
     except Exception:
         db.rollback()
         raise
     return redirect(url_for("librarian_dashboard"))
+
 
 @app.post("/librarian/reservations/<int:res_id>/<string:decision>")
 @role_required("librarian", "admin")
@@ -802,8 +976,7 @@ def handle_reservation(res_id, decision):
         refresh_reservations(db)
         res = db.execute(
             """SELECT r.*,b.title FROM reservations r JOIN books b ON b.id=r.book_id
-               WHERE r.id=?""", (res_id,)
-        ).fetchone()
+               WHERE r.id=?""", (res_id,)).fetchone()
         if res is None or res["status"] not in ("pending", "ready"):
             db.rollback()
             flash("Reservation not found or already processed.", "error")
@@ -811,13 +984,11 @@ def handle_reservation(res_id, decision):
         if decision == "cancel":
             if res["status"] == "ready":
                 db.execute(
-                    "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) WHERE id=?",
-                    (res["book_id"],)
-                )
+                    "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
+                    "WHERE id=?", (res["book_id"],))
             db.execute(
-                "UPDATE reservations SET status='cancelled' WHERE id=? AND status IN ('pending','ready')",
-                (res_id,)
-            )
+                "UPDATE reservations SET status='cancelled' "
+                "WHERE id=? AND status IN ('pending','ready')", (res_id,))
             allocate_reservations(db, res["book_id"])
             db.commit()
             flash("Reservation cancelled.", "info")
@@ -830,22 +1001,32 @@ def handle_reservation(res_id, decision):
                 flash("Process the oldest eligible reservation first.", "error")
                 return redirect(url_for("librarian_dashboard"))
             allocate_reservations(db, res["book_id"])
-            res = db.execute("SELECT * FROM reservations WHERE id=?", (res_id,)).fetchone()
+            res = db.execute("SELECT * FROM reservations WHERE id=?",
+                             (res_id,)).fetchone()
         if res["status"] != "ready":
             db.rollback()
             flash("No copy is available yet. The reservation remains pending.", "error")
             return redirect(url_for("librarian_dashboard"))
 
+        # Fix #5: guard against a duplicate active loan.
+        if active_loan_exists(db, res["user_id"], res["book_id"]):
+            db.rollback()
+            flash("This student already has an active loan for this book.",
+                  "error")
+            return redirect(url_for("librarian_dashboard"))
+
         now = datetime.now()
         due = (now + timedelta(days=LOAN_DAYS)).date().isoformat()
         db.execute(
-            "INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) VALUES (?,?,?,?,'borrowed')",
-            (res["book_id"], res["user_id"], now.date().isoformat(), due)
-        )
-        db.execute("UPDATE reservations SET status='fulfilled' WHERE id=? AND status='ready'", (res_id,))
+            "INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) "
+            "VALUES (?,?,?,?,'borrowed')",
+            (res["book_id"], res["user_id"], now.date().isoformat(), due))
+        db.execute("UPDATE reservations SET status='fulfilled' "
+                   "WHERE id=? AND status='ready'", (res_id,))
         allocate_reservations(db, res["book_id"])
         db.commit()
-        flash(f"Reservation fulfilled — {res['title']} issued (due {due}).", "success")
+        flash(f"Reservation fulfilled — {res['title']} issued (due {due}).",
+              "success")
     except Exception:
         db.rollback()
         raise
@@ -861,12 +1042,12 @@ def admin_books():
         author = request.form.get("author", "").strip()
         isbn = request.form.get("isbn", "").strip() or None
         category = request.form.get("category", "").strip() or None
-        copies_raw = request.form.get("total_copies", "1").strip()
-        copies = int(copies_raw) if copies_raw.isdigit() else 0
+        copies = parse_int(request.form.get("total_copies", "1"),
+                           default=None, min_val=1, max_val=10000)
 
         if not title or not author:
             flash("Title and author are required.", "error")
-        elif copies < 1 or copies > 10000:
+        elif copies is None:
             flash("Copies must be a whole number from 1 to 10,000.", "error")
         else:
             db.execute(
@@ -894,21 +1075,26 @@ def admin_book_edit(book_id):
         author = request.form.get("author", "").strip()
         isbn = request.form.get("isbn", "").strip() or None
         category = request.form.get("category", "").strip() or None
-        copies_raw = request.form.get("total_copies", "1").strip()
-        copies = int(copies_raw) if copies_raw.isdigit() else 0
+        # Fix #3 + #20: bounds match admin_books, robust integer parsing.
+        copies = parse_int(request.form.get("total_copies", "1"),
+                           default=None, min_val=1, max_val=10000)
 
-        borrowed = book["total_copies"] - book["available_copies"]
+        unavailable = book["total_copies"] - book["available_copies"]
         if not title or not author:
             flash("Title and author are required.", "error")
-        elif copies < borrowed:
-            flash(f"{borrowed} copy(ies) are currently out on loan; total copies "
-                  f"cannot be lower than that.", "error")
+        elif copies is None:
+            flash("Copies must be a whole number from 1 to 10,000.", "error")
+        elif copies < unavailable:
+            flash(f"{unavailable} copy(ies) are currently unavailable (on loan "
+                  f"or held); total copies cannot be lower than that.", "error")
         else:
-            new_available = copies - borrowed
+            new_available = copies - unavailable
             db.execute(
                 "UPDATE books SET isbn=?, title=?, author=?, category=?, "
                 "total_copies=?, available_copies=? WHERE id=?",
                 (isbn, title, author, category, copies, new_available, book_id))
+            # Fix #10: allocate newly added copies to pending holds.
+            allocate_reservations(db, book_id)
             db.commit()
             flash("Book updated.", "success")
             return redirect(url_for("admin_books"))
@@ -920,11 +1106,21 @@ def admin_book_edit(book_id):
 @role_required("admin")
 def admin_book_delete(book_id):
     db = get_db()
+    # Fix #4: also block deletion when active reservations or queue entries exist.
     history = db.execute(
         "SELECT COUNT(*) AS c FROM transactions WHERE book_id=?", (book_id,)
     ).fetchone()["c"]
-    if history:
-        flash("This book has transaction history and cannot be deleted. Edit it instead.", "error")
+    active_holds = db.execute(
+        "SELECT COUNT(*) AS c FROM reservations WHERE book_id=? "
+        "AND status IN ('pending','ready')", (book_id,)
+    ).fetchone()["c"]
+    active_queue = db.execute(
+        "SELECT COUNT(*) AS c FROM queue_entries WHERE book_id=? "
+        "AND status='waiting'", (book_id,)
+    ).fetchone()["c"]
+    if history or active_holds or active_queue:
+        flash("This book has transaction history, active holds or queued "
+              "requests and cannot be deleted. Edit it instead.", "error")
     else:
         db.execute("DELETE FROM books WHERE id=?", (book_id,))
         db.commit()
@@ -939,7 +1135,9 @@ def admin_users():
     if request.method == "POST":
         user_id = request.form.get("user_id", type=int)
         role = request.form.get("role")
-        if role in ("student", "librarian", "admin") and user_id != session["user_id"]:
+        if (role in ("student", "librarian", "admin")
+                and user_id is not None
+                and user_id != session["user_id"]):
             db.execute("UPDATE users SET role=? WHERE id=?", (role, user_id))
             db.commit()
             flash("User role updated.", "success")
@@ -950,7 +1148,8 @@ def admin_users():
     rows = db.execute(
         """SELECT u.*,
                   (SELECT COUNT(*) FROM transactions t
-                   WHERE t.user_id = u.id AND t.status IN ('borrowed','overdue')) AS on_loan
+                   WHERE t.user_id = u.id
+                     AND t.status IN ('borrowed','overdue')) AS on_loan
            FROM users u ORDER BY u.role, u.full_name""").fetchall()
     return render_template("admin_users.html", users=rows)
 
@@ -984,6 +1183,7 @@ TEMPLATES = {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Library Queue System{% endblock %}</title>
+{% block head %}{% endblock %}
 <style>
   :root{--bg:#f6f7fb;--card:#fff;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;
         --brand:#2563eb;--ok:#059669;--warn:#d97706;--err:#dc2626}
@@ -1009,6 +1209,7 @@ TEMPLATES = {
   .btn.danger{background:var(--err)}
   .btn.ok{background:var(--ok)}
   .btn.small{padding:4px 8px;font-size:12px}
+  .btn[disabled]{opacity:.5;cursor:not-allowed}
   input,select{padding:8px;border:1px solid var(--line);border-radius:6px;font-size:14px;width:100%}
   label{font-size:13px;font-weight:600;display:block;margin:10px 0 4px}
   .flash{list-style:none;padding:0;margin:0 0 16px}
@@ -1123,7 +1324,7 @@ TEMPLATES = {
   <table>
     <thead>
       <tr><th>Title</th><th>Author</th><th>Category</th><th>ISBN</th>
-          <th>Availability</th><th>Reservations</th><th></th></tr>
+          <th>Availability</th><th>Active holds</th><th></th></tr>
     </thead>
     <tbody>
       {% for b in books %}
@@ -1162,7 +1363,7 @@ TEMPLATES = {
   <div class="grid">
     <div class="stat"><b>{{ book.available_copies }}/{{ book.total_copies }}</b>
       <span>Copies available</span></div>
-    <div class="stat"><b>{{ pending_reservations }}</b><span>Pending reservations</span></div>
+    <div class="stat"><b>{{ pending_reservations }}</b><span>Active holds</span></div>
     <div class="stat"><b>{{ queue_len }}</b><span>In borrow queue</span></div>
   </div>
 
@@ -1181,10 +1382,11 @@ TEMPLATES = {
     <a class="btn ghost" href="{{ url_for('books') }}">Back to catalogue</a>
   </div>
   <p class="muted">A reservation asks the librarian to hold a copy for you.
-     Joining the borrow queue places you in line for the next available copy.</p>
+     Joining the borrow queue places you in line for the next available copy.
+     Reservations are served before ordinary borrowing.</p>
   {% endif %}
 
-  <h3>Borrow queue for this book (reservations have priority)</h3>
+  <h3>Borrow queue for this book</h3>
   <table>
     <thead><tr><th>#</th><th>Student</th><th>Joined</th></tr></thead>
     <tbody>
@@ -1283,6 +1485,7 @@ TEMPLATES = {
 
     "librarian.html": """
 {% extends "base.html" %}
+{% block head %}<meta http-equiv="refresh" content="{{ refresh_seconds }}">{% endblock %}
 {% block content %}
 <div class="card">
   <h2>Library Overview</h2>
@@ -1292,18 +1495,18 @@ TEMPLATES = {
     <div class="stat"><b>{{ stats.borrowed }}</b><span>Books on loan</span></div>
     <div class="stat"><b>{{ stats.overdue }}</b><span>Overdue</span></div>
     <div class="stat"><b>{{ stats.waiting }}</b><span>In queue</span></div>
-    <div class="stat"><b>{{ stats.reservations }}</b><span>Pending reservations</span></div>
+    <div class="stat"><b>{{ stats.reservations }}</b><span>Active reservations</span></div>
   </div>
 </div>
 
 <div class="card">
-  <h2>Queue Monitor</h2><p class="muted">Queue updates every {{ refresh_seconds }} seconds. ETA is an estimate only.</p>
+  <h2>Queue Monitor</h2>
+  <p class="muted">Queue updates every {{ refresh_seconds }} seconds. ETA is an estimate only.</p>
   <div class="row" style="margin:10px 0">
     <a class="btn small {{ 'ok' if queue_filter == 'all' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='all') }}">All</a>
     <a class="btn small {{ 'ok' if queue_filter == 'borrow' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='borrow') }}">Borrow</a>
     <a class="btn small {{ 'ok' if queue_filter == 'return' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='return') }}">Return</a>
   </div>
-  <meta http-equiv="refresh" content="{{ refresh_seconds }}">
   <table>
     <thead>
       <tr><th>#</th><th>Student</th><th>Action</th><th>Book</th>
@@ -1409,7 +1612,7 @@ TEMPLATES = {
       <div><label>ISBN</label><input name="isbn"></div>
       <div><label>Category</label><input name="category"></div>
       <div><label>Copies</label>
-        <input type="number" name="total_copies" value="1" min="1"></div>
+        <input type="number" name="total_copies" value="1" min="1" max="10000"></div>
       <div style="display:flex;align-items:flex-end"><button class="btn">Add book</button></div>
     </div>
   </form>
@@ -1461,13 +1664,13 @@ TEMPLATES = {
     <label>ISBN</label><input name="isbn" value="{{ book.isbn or '' }}">
     <label>Category</label><input name="category" value="{{ book.category or '' }}">
     <label>Total copies</label>
-    <input type="number" name="total_copies" min="1" value="{{ book.total_copies }}">
+    <input type="number" name="total_copies" min="1" max="10000" value="{{ book.total_copies }}">
     <div style="margin-top:16px" class="row">
       <button class="btn">Save changes</button>
       <a class="btn ghost" href="{{ url_for('admin_books') }}">Cancel</a>
     </div>
   </form>
-  <p class="muted">Copies currently on loan: {{ book.total_copies - book.available_copies }}</p>
+  <p class="muted">Copies currently unavailable (on loan or held): {{ book.total_copies - book.available_copies }}</p>
 </div>
 {% endblock %}
 """,
@@ -1533,4 +1736,4 @@ app.jinja_loader = DictLoader(TEMPLATES)
 init_db()
 
 if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
+    app.run(debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes"))

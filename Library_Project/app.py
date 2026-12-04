@@ -1,13 +1,19 @@
 """
 Library Queue Monitoring and Book Reservation System
 ----------------------------------------------------
-A single-file Flask + Supabase (Postgres) web application.
+A single-file Flask + SQLite web application.
+
+Features
+  * Student / Librarian / Admin accounts (hashed passwords)
+  * Book inventory: search, view availability, admin CRUD
+  * Book reservations (pending -> ready -> fulfilled / cancelled / expired)
+  * Virtual first-come-first-served queue for BORROW and RETURN transactions
+  * Librarian dashboard: live queue monitor, serve / cancel entries,
+    confirm reservations, overdue tracking, recent activity
+  * Admin panel: manage books and user roles
 
 Run:
-    pip install flask psycopg2-binary python-dotenv
-    # .env:
-    #   DATABASE_URL=postgresql://postgres.[ref]:[pw]@aws-0-[region].pooler.supabase.com:6543/postgres?sslmode=require
-    #   SECRET_KEY=some-long-random-string
+    pip install flask
     python app.py
     open http://127.0.0.1:5000
 
@@ -22,6 +28,8 @@ import functools
 import hmac
 import os
 import secrets
+import shutil
+import sqlite3
 import time
 from datetime import datetime, timedelta
 
@@ -30,27 +38,21 @@ from flask import (Flask, abort, flash, g, redirect, render_template,
 from jinja2 import DictLoader
 from werkzeug.security import check_password_hash, generate_password_hash
 
-import psycopg2
-import psycopg2.extras
-
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
-DATABASE_URL = os.environ.get("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError(
-        "DATABASE_URL is not set. Add your Supabase connection string "
-        "to .env locally, or to Vercel Environment Variables."
-    )
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ORIGINAL_DB = os.path.join(BASE_DIR, "library.db")
 
-LOAN_DAYS = 14
-AVG_SERVICE_MINUTES = 2
+if os.environ.get("VERCEL"):
+    DATABASE = "/tmp/library.db"
+    if not os.path.exists(DATABASE) and os.path.exists(ORIGINAL_DB):
+        shutil.copy2(ORIGINAL_DB, DATABASE)
+else:
+    DATABASE = ORIGINAL_DB
+
+LOAN_DAYS = 14           # borrowing period
+AVG_SERVICE_MINUTES = 2  # used for wait-time estimates
 
 app = Flask(__name__)
 app.config.update(
@@ -58,6 +60,7 @@ app.config.update(
     SESSION_COOKIE_NAME="lqs_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    # Set COOKIE_SECURE=1 in production (HTTPS).
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
 )
@@ -65,62 +68,24 @@ app.secret_key = app.config["SECRET_KEY"]
 RESERVATION_HOLD_HOURS = 48
 DASHBOARD_REFRESH_SECONDS = 15
 
+# Login throttling (in-memory; per-process. Good enough for a single-instance demo.)
 LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_ATTEMPTS = 5
-_login_attempts = {}
+_login_attempts = {}  # username -> [timestamps]
 
 
 # --------------------------------------------------------------------------
-# Database helpers (Postgres via psycopg2)
+# Database helpers
 # --------------------------------------------------------------------------
-def _q(sql):
-    """Convert SQLite-style '?' placeholders to psycopg2 '%s'."""
-    return sql.replace("?", "%s")
-
-
-class _Cursor:
-    def __init__(self, cur):
-        self._cur = cur
-    def execute(self, sql, params=None):
-        self._cur.execute(_q(sql), params)
-    def executemany(self, sql, seq):
-        self._cur.executemany(_q(sql), seq)
-    def fetchone(self):
-        return self._cur.fetchone()
-    def fetchall(self):
-        return self._cur.fetchall()
-    @property
-    def rowcount(self):
-        return self._cur.rowcount
-    def close(self):
-        self._cur.close()
-
-
-class _Conn:
-    """Thin adapter so existing db.execute(...) calls keep working."""
-    def __init__(self, conn):
-        self._conn = conn
-    def execute(self, sql, params=None):
-        cur = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        cur.execute(_q(sql), params)
-        return _Cursor(cur)
-    def executemany(self, sql, seq):
-        cur = self._conn.cursor()
-        cur.executemany(_q(sql), seq)
-        return _Cursor(cur)
-    def commit(self):
-        self._conn.commit()
-    def rollback(self):
-        self._conn.rollback()
-    def close(self):
-        self._conn.close()
-
-
 def get_db():
     if "db" not in g:
-        raw = psycopg2.connect(DATABASE_URL, connect_timeout=10)
-        raw.autocommit = False
-        g.db = _Conn(raw)
+        g.db = sqlite3.connect(DATABASE, timeout=15)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db.execute("PRAGMA busy_timeout = 15000")
+        # WAL reduces reader/writer contention.
+        g.db.execute("PRAGMA journal_mode = WAL")
+        g.db.execute("PRAGMA synchronous = NORMAL")
     return g.db
 
 
@@ -131,9 +96,12 @@ def close_db(_exc=None):
         db.close()
 
 
+# Fix #8: transactions is now created *before* queue_entries so the FK is
+# resolved cleanly. Added CHECK constraints (Fix #7) to keep availability,
+# statuses, and copy counts consistent at the DB layer.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    id            SERIAL PRIMARY KEY,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     username      TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     full_name     TEXT NOT NULL,
@@ -144,7 +112,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS books (
-    id               SERIAL PRIMARY KEY,
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
     isbn             TEXT,
     title            TEXT NOT NULL,
     author           TEXT NOT NULL,
@@ -155,7 +123,7 @@ CREATE TABLE IF NOT EXISTS books (
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
-    id          SERIAL PRIMARY KEY,
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
     book_id     INTEGER NOT NULL REFERENCES books(id),
     user_id     INTEGER NOT NULL REFERENCES users(id),
     borrow_date TEXT NOT NULL,
@@ -166,7 +134,7 @@ CREATE TABLE IF NOT EXISTS transactions (
 );
 
 CREATE TABLE IF NOT EXISTS reservations (
-    id         SERIAL PRIMARY KEY,
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
     book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     status     TEXT NOT NULL DEFAULT 'pending'
@@ -177,7 +145,7 @@ CREATE TABLE IF NOT EXISTS reservations (
 );
 
 CREATE TABLE IF NOT EXISTS queue_entries (
-    id             SERIAL PRIMARY KEY,
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     book_id        INTEGER REFERENCES books(id) ON DELETE SET NULL,
     transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
@@ -188,15 +156,6 @@ CREATE TABLE IF NOT EXISTS queue_entries (
     served_at      TEXT,
     served_by      INTEGER REFERENCES users(id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_queue_waiting_order
-    ON queue_entries(status, action, created_at, id);
-CREATE INDEX IF NOT EXISTS idx_queue_user_book
-    ON queue_entries(user_id, book_id, action, status);
-CREATE INDEX IF NOT EXISTS idx_reservations_book_order
-    ON reservations(book_id, status, created_at, id);
-CREATE INDEX IF NOT EXISTS idx_transactions_user_book_status
-    ON transactions(user_id, book_id, status);
 """
 
 
@@ -209,6 +168,7 @@ def today_iso():
 
 
 def parse_int(value, default=None, min_val=None, max_val=None):
+    """Fix #20: robust integer parsing for form inputs."""
     try:
         n = int(str(value).strip())
     except (TypeError, ValueError):
@@ -221,6 +181,7 @@ def parse_int(value, default=None, min_val=None, max_val=None):
 
 
 def refresh_overdue(db):
+    """Flag borrowed books whose due date has passed."""
     db.execute(
         "UPDATE transactions SET status='overdue' "
         "WHERE status='borrowed' AND due_date < ?",
@@ -229,6 +190,7 @@ def refresh_overdue(db):
 
 
 def humanize_since(iso_string):
+    """Turn an ISO timestamp into a short 'how long ago' label."""
     try:
         then = datetime.fromisoformat(iso_string)
     except (TypeError, ValueError):
@@ -280,6 +242,7 @@ def security_checks():
             )
 
 
+# Fix #12: baseline security headers.
 @app.after_request
 def set_security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -296,6 +259,7 @@ def active_loan_exists(db, user_id, book_id):
 
 
 def allocate_reservations(db, book_id):
+    """Allocate available copies to the oldest eligible reservations."""
     allocated = []
     while True:
         stock = db.execute(
@@ -331,7 +295,10 @@ def allocate_reservations(db, book_id):
     return allocated
 
 
+# Fix #1: no longer walks every book. Only books with pending reservations
+# (or books whose holds just expired) are processed.
 def refresh_reservations(db):
+    """Expire holds, return their copies to stock, then allocate in FCFS order."""
     expired = db.execute(
         "SELECT id,book_id FROM reservations WHERE status='ready' "
         "AND expires_at IS NOT NULL AND expires_at<=?", (now_iso(),)
@@ -340,9 +307,8 @@ def refresh_reservations(db):
     for item in expired:
         db.execute("UPDATE reservations SET status='expired' WHERE id=?",
                    (item["id"],))
-        # Postgres: LEAST, not MIN (MIN is aggregate-only in PG)
         db.execute(
-            "UPDATE books SET available_copies=LEAST(total_copies,available_copies+1) "
+            "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
             "WHERE id=?", (item["book_id"],)
         )
         affected.add(item["book_id"])
@@ -354,56 +320,67 @@ def refresh_reservations(db):
 
 
 def init_db():
-    conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
-    conn.autocommit = True
-    try:
-        with conn.cursor() as cur:
-            for stmt in (s.strip() for s in SCHEMA.split(";") if s.strip()):
-                cur.execute(stmt)
+    """Create tables and seed demo data on first run."""
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    # Fix #24: enable FKs during init as well.
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    reservation_columns = {row["name"] for row in conn.execute(
+        "PRAGMA table_info(reservations)")}
+    if "ready_at" not in reservation_columns:
+        conn.execute("ALTER TABLE reservations ADD COLUMN ready_at TEXT")
+    if "expires_at" not in reservation_columns:
+        conn.execute("ALTER TABLE reservations ADD COLUMN expires_at TEXT")
+    conn.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_queue_waiting_order
+            ON queue_entries(status, action, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_queue_user_book
+            ON queue_entries(user_id, book_id, action, status);
+        CREATE INDEX IF NOT EXISTS idx_reservations_book_order
+            ON reservations(book_id, status, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_transactions_user_book_status
+            ON transactions(user_id, book_id, status);
+    """)
 
-            cur.execute("SELECT COUNT(*) FROM users")
-            if cur.fetchone()[0] == 0:
-                users = [
-                    ("admin", generate_password_hash("admin123"),
-                     "System Administrator", None, "admin@library.edu", "admin"),
-                    ("librarian", generate_password_hash("lib123"),
-                     "Maria Santos", None, "librarian@library.edu", "librarian"),
-                    ("juan", generate_password_hash("student123"),
-                     "Juan Dela Cruz", "2021-00123", "juan@uni.edu", "student"),
-                    ("ana", generate_password_hash("student123"),
-                     "Ana Reyes", "2021-00456", "ana@uni.edu", "student"),
-                ]
-                for u in users:
-                    cur.execute(
-                        "INSERT INTO users(username, password_hash, full_name, "
-                        "student_id, email, role) VALUES (%s,%s,%s,%s,%s,%s) "
-                        "ON CONFLICT (username) DO NOTHING", u)
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        users = [
+            ("admin", generate_password_hash("admin123"),
+             "System Administrator", None, "admin@library.edu", "admin"),
+            ("librarian", generate_password_hash("lib123"),
+             "Maria Santos", None, "librarian@library.edu", "librarian"),
+            ("juan", generate_password_hash("student123"),
+             "Juan Dela Cruz", "2021-00123", "juan@uni.edu", "student"),
+            ("ana", generate_password_hash("student123"),
+             "Ana Reyes", "2021-00456", "ana@uni.edu", "student"),
+        ]
+        conn.executemany(
+            "INSERT INTO users(username, password_hash, full_name, student_id, email, role) "
+            "VALUES (?,?,?,?,?,?)", users)
 
-            cur.execute("SELECT COUNT(*) FROM books")
-            if cur.fetchone()[0] == 0:
-                books = [
-                    ("978-0132350884", "Clean Code", "Robert C. Martin",
-                     "Computer Science", 3, 3),
-                    ("978-0134685991", "Effective Java", "Joshua Bloch",
-                     "Computer Science", 2, 2),
-                    ("978-0062316097", "Sapiens", "Yuval Noah Harari",
-                     "History", 4, 4),
-                    ("978-0143127741", "The Body Keeps the Score",
-                     "Bessel van der Kolk", "Psychology", 2, 2),
-                    ("978-1501139154", "Educated", "Tara Westover",
-                     "Biography", 1, 1),
-                    ("978-0321563842", "The C Programming Language",
-                     "Brian W. Kernighan", "Computer Science", 3, 3),
-                    ("978-0061120084", "To Kill a Mockingbird", "Harper Lee",
-                     "Fiction", 5, 5),
-                ]
-                for b in books:
-                    cur.execute(
-                        "INSERT INTO books(isbn, title, author, category, "
-                        "total_copies, available_copies) "
-                        "VALUES (%s,%s,%s,%s,%s,%s)", b)
-    finally:
-        conn.close()
+    if conn.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 0:
+        books = [
+            ("978-0132350884", "Clean Code", "Robert C. Martin",
+             "Computer Science", 3, 3),
+            ("978-0134685991", "Effective Java", "Joshua Bloch",
+             "Computer Science", 2, 2),
+            ("978-0062316097", "Sapiens", "Yuval Noah Harari",
+             "History", 4, 4),
+            ("978-0143127741", "The Body Keeps the Score", "Bessel van der Kolk",
+             "Psychology", 2, 2),
+            ("978-1501139154", "Educated", "Tara Westover",
+             "Biography", 1, 1),
+            ("978-0321563842", "The C Programming Language", "Brian W. Kernighan",
+             "Computer Science", 3, 3),
+            ("978-0061120084", "To Kill a Mockingbird", "Harper Lee",
+             "Fiction", 5, 5),
+        ]
+        conn.executemany(
+            "INSERT INTO books(isbn, title, author, category, total_copies, available_copies) "
+            "VALUES (?,?,?,?,?,?)", books)
+
+    conn.commit()
+    conn.close()
 
 
 # --------------------------------------------------------------------------
@@ -434,7 +411,7 @@ def role_required(*roles):
 
 
 # --------------------------------------------------------------------------
-# Login throttling
+# Login throttling helpers
 # --------------------------------------------------------------------------
 def _login_rate_limited(username):
     now = time.time()
@@ -520,7 +497,7 @@ def login():
         if user and check_password_hash(user["password_hash"], password):
             _login_attempts.pop(username, None)
             session.clear()
-            session.permanent = True
+            session.permanent = True  # Fix #2
             session["user_id"] = user["id"]
             session["username"] = user["username"]
             session["full_name"] = user["full_name"]
@@ -547,6 +524,7 @@ def logout():
 def books():
     query = request.args.get("q", "").strip()
     db = get_db()
+    # Fix #9: count both pending and ready holds.
     sql = """
         SELECT b.*,
                (SELECT COUNT(*) FROM reservations r
@@ -556,9 +534,8 @@ def books():
     """
     params = []
     if query:
-        # Postgres: ILIKE (case-insensitive), LIKE is case-sensitive
-        sql += (" WHERE b.title ILIKE ? OR b.author ILIKE ? "
-                "OR b.isbn ILIKE ? OR b.category ILIKE ?")
+        sql += (" WHERE b.title LIKE ? OR b.author LIKE ? "
+                "OR b.isbn LIKE ? OR b.category LIKE ?")
         like = f"%{query}%"
         params = [like, like, like, like]
     sql += " ORDER BY b.title"
@@ -573,6 +550,7 @@ def book_detail(book_id):
     book = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
     if book is None:
         abort(404)
+    # Fix #9: include ready holds in the count.
     pending = db.execute(
         "SELECT COUNT(*) AS c FROM reservations WHERE book_id=? AND status IN ('pending','ready')",
         (book_id,)).fetchone()["c"]
@@ -581,6 +559,7 @@ def book_detail(book_id):
            JOIN users u ON u.id = q.user_id
            WHERE q.book_id=? AND q.action='borrow' AND q.status='waiting'
            ORDER BY q.created_at, q.id""", (book_id,)).fetchall()
+    # Fix #15: hide other students' names from non-staff viewers.
     is_staff = session.get("role") in ("librarian", "admin")
     queue = []
     for i, row in enumerate(waiting, 1):
@@ -594,6 +573,7 @@ def book_detail(book_id):
 
 
 def queue_position(db, entry):
+    """Borrow positions are per book; returns share one global queue."""
     if entry["action"] == "borrow":
         ahead = db.execute(
             """SELECT COUNT(*) AS c FROM queue_entries
@@ -626,6 +606,7 @@ def next_pending_reservation(db, book_id):
     ).fetchone()
 
 
+# Fix #22: validate before BEGIN so abort() cannot land inside the transaction.
 @app.post("/books/<int:book_id>/reserve")
 @login_required
 def reserve(book_id):
@@ -635,7 +616,7 @@ def reserve(book_id):
         abort(404)
     uid = session["user_id"]
     try:
-        # NOTE: no BEGIN IMMEDIATE — psycopg2 already opens a transaction.
+        db.execute("BEGIN IMMEDIATE")
         refresh_reservations(db)
         duplicate = db.execute(
             "SELECT 1 FROM reservations WHERE book_id=? AND user_id=? "
@@ -687,6 +668,7 @@ def queue_join():
         return redirect(url_for("books"))
     user_id = session["user_id"]
     try:
+        db.execute("BEGIN IMMEDIATE")
         if action == "borrow":
             book_id = request.form.get("book_id", type=int)
             book = db.execute("SELECT * FROM books WHERE id=?",
@@ -699,7 +681,9 @@ def queue_join():
                 "SELECT 1 FROM queue_entries WHERE user_id=? AND action='borrow' "
                 "AND book_id=? AND status='waiting'",
                 (user_id, book_id)).fetchone()
+            # Fix #17: reuse the shared helper.
             active_loan = active_loan_exists(db, user_id, book_id)
+            # Fix #18: also block when a ready hold exists.
             active_hold = db.execute(
                 "SELECT 1 FROM reservations WHERE user_id=? AND book_id=? "
                 "AND status IN ('pending','ready')",
@@ -752,6 +736,7 @@ def queue_join():
 def queue_cancel(entry_id):
     db = get_db()
     try:
+        db.execute("BEGIN IMMEDIATE")
         entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'",
                            (entry_id,)).fetchone()
         if entry is None:
@@ -866,6 +851,7 @@ def librarian_dashboard():
         ).fetchone()["c"],
         "overdue": db.execute(
             "SELECT COUNT(*) AS c FROM transactions WHERE status='overdue'").fetchone()["c"],
+        # Fix #6: report the whole queue length, not the filtered view.
         "waiting": len(waiting),
         "reservations": len(reservations),
     }
@@ -880,6 +866,8 @@ def librarian_dashboard():
 def serve_queue(entry_id):
     db = get_db()
     try:
+        db.execute("BEGIN IMMEDIATE")
+        # Fix #21: refresh holds before branching so returns also see expiries.
         refresh_reservations(db)
         entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'",
                            (entry_id,)).fetchone()
@@ -949,9 +937,8 @@ def serve_queue(entry_id):
                 db.rollback()
                 flash("This return has already been processed.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            # Postgres: LEAST
             db.execute(
-                "UPDATE books SET available_copies=LEAST(available_copies+1,total_copies) "
+                "UPDATE books SET available_copies=MIN(available_copies+1,total_copies) "
                 "WHERE id=?", (tx["book_id"],))
             allocate_reservations(db, tx["book_id"])
             reservation = next_pending_reservation(db, tx["book_id"])
@@ -985,6 +972,7 @@ def handle_reservation(res_id, decision):
         abort(400)
     db = get_db()
     try:
+        db.execute("BEGIN IMMEDIATE")
         refresh_reservations(db)
         res = db.execute(
             """SELECT r.*,b.title FROM reservations r JOIN books b ON b.id=r.book_id
@@ -995,9 +983,8 @@ def handle_reservation(res_id, decision):
             return redirect(url_for("librarian_dashboard"))
         if decision == "cancel":
             if res["status"] == "ready":
-                # Postgres: LEAST
                 db.execute(
-                    "UPDATE books SET available_copies=LEAST(total_copies,available_copies+1) "
+                    "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
                     "WHERE id=?", (res["book_id"],))
             db.execute(
                 "UPDATE reservations SET status='cancelled' "
@@ -1021,6 +1008,7 @@ def handle_reservation(res_id, decision):
             flash("No copy is available yet. The reservation remains pending.", "error")
             return redirect(url_for("librarian_dashboard"))
 
+        # Fix #5: guard against a duplicate active loan.
         if active_loan_exists(db, res["user_id"], res["book_id"]):
             db.rollback()
             flash("This student already has an active loan for this book.",
@@ -1087,6 +1075,7 @@ def admin_book_edit(book_id):
         author = request.form.get("author", "").strip()
         isbn = request.form.get("isbn", "").strip() or None
         category = request.form.get("category", "").strip() or None
+        # Fix #3 + #20: bounds match admin_books, robust integer parsing.
         copies = parse_int(request.form.get("total_copies", "1"),
                            default=None, min_val=1, max_val=10000)
 
@@ -1104,6 +1093,7 @@ def admin_book_edit(book_id):
                 "UPDATE books SET isbn=?, title=?, author=?, category=?, "
                 "total_copies=?, available_copies=? WHERE id=?",
                 (isbn, title, author, category, copies, new_available, book_id))
+            # Fix #10: allocate newly added copies to pending holds.
             allocate_reservations(db, book_id)
             db.commit()
             flash("Book updated.", "success")
@@ -1116,6 +1106,7 @@ def admin_book_edit(book_id):
 @role_required("admin")
 def admin_book_delete(book_id):
     db = get_db()
+    # Fix #4: also block deletion when active reservations or queue entries exist.
     history = db.execute(
         "SELECT COUNT(*) AS c FROM transactions WHERE book_id=?", (book_id,)
     ).fetchone()["c"]
@@ -1182,13 +1173,561 @@ def not_found(_e):
 
 
 # --------------------------------------------------------------------------
-# Templates (identical to what you posted — no DB-specific changes needed)
+# Templates (kept inline so the app is a single file)
 # --------------------------------------------------------------------------
 TEMPLATES = {
-    # ... (unchanged from your version — kept identical to your code) ...
+    "base.html": """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Library Queue System{% endblock %}</title>
+{% block head %}{% endblock %}
+<style>
+  :root{--bg:#f6f7fb;--card:#fff;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;
+        --brand:#2563eb;--ok:#059669;--warn:#d97706;--err:#dc2626}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+  header{background:#1e293b;color:#fff;padding:12px 24px;display:flex;justify-content:space-between;
+         align-items:center;flex-wrap:wrap;gap:12px}
+  header a{color:#fff;text-decoration:none}
+  header h1{font-size:18px;margin:0}
+  nav{display:flex;gap:12px;flex-wrap:wrap;font-size:14px;align-items:center}
+  nav a{padding:4px 8px;border-radius:6px}
+  nav a:hover{background:rgba(255,255,255,.15)}
+  main{max-width:1100px;margin:24px auto;padding:0 16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:18px}
+  h2{margin:0 0 12px;font-size:20px}
+  h3{margin:18px 0 8px;font-size:16px}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:middle}
+  th{background:#f1f5f9;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+  .btn,button{background:var(--brand);color:#fff;border:0;padding:7px 12px;border-radius:6px;
+              font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
+  .btn.ghost{background:#e2e8f0;color:#1e293b}
+  .btn.danger{background:var(--err)}
+  .btn.ok{background:var(--ok)}
+  .btn.small{padding:4px 8px;font-size:12px}
+  .btn[disabled]{opacity:.5;cursor:not-allowed}
+  input,select{padding:8px;border:1px solid var(--line);border-radius:6px;font-size:14px;width:100%}
+  label{font-size:13px;font-weight:600;display:block;margin:10px 0 4px}
+  .flash{list-style:none;padding:0;margin:0 0 16px}
+  .flash li{padding:10px 12px;border-radius:8px;margin-bottom:8px;font-size:14px}
+  .flash.success{background:#dcfce7;color:#166534}
+  .flash.error{background:#fee2e2;color:#991b1b}
+  .flash.info{background:#dbeafe;color:#1e40af}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+  .stat{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:14px}
+  .stat b{display:block;font-size:26px}
+  .stat span{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .row form{margin:0}
+  .search{display:flex;gap:8px;margin-bottom:14px}
+  .muted{color:var(--muted);font-size:13px}
+  .tag{font-size:11px;padding:2px 8px;border-radius:999px;background:#e2e8f0;color:#334155;
+       text-transform:capitalize;white-space:nowrap}
+  .tag.waiting{background:#fef3c7;color:#92400e}
+  .tag.done,.tag.returned,.tag.fulfilled{background:#dcfce7;color:#166534}
+  .tag.borrowed{background:#dbeafe;color:#1e40af}
+  .tag.overdue,.tag.cancelled,.tag.error{background:#fee2e2;color:#991b1b}
+  .tag.pending{background:#e0e7ff;color:#3730a3}
+  .tag.ready{background:#fef3c7;color:#92400e}
+  .tag.expired{background:#fee2e2;color:#991b1b}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="{{ url_for('home') }}">📚 Library Queue System</a></h1>
+  <nav>
+    {% if session.get('user_id') %}
+      <a href="{{ url_for('books') }}">Books</a>
+      <a href="{{ url_for('my_queue') }}">My Queue</a>
+      {% if session.get('role') in ('librarian','admin') %}
+        <a href="{{ url_for('librarian_dashboard') }}">Librarian</a>
+      {% endif %}
+      {% if session.get('role') == 'admin' %}
+        <a href="{{ url_for('admin_books') }}">Manage Books</a>
+        <a href="{{ url_for('admin_users') }}">Users</a>
+      {% endif %}
+      <span style="color:#cbd5e1">{{ session.get('full_name') }} ({{ session.get('role') }})</span>
+      <form method="post" action="{{ url_for('logout') }}" style="display:inline">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <button class="btn small ghost">Logout</button>
+      </form>
+    {% else %}
+      <a href="{{ url_for('login') }}">Login</a>
+      <a href="{{ url_for('register') }}">Register</a>
+    {% endif %}
+  </nav>
+</header>
+<main>
+  {% with msgs = get_flashed_messages(with_categories=true) %}
+    {% if msgs %}
+      <ul class="flash">
+        {% for category, msg in msgs %}<li class="{{ category }}">{{ msg }}</li>{% endfor %}
+      </ul>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>
+""",
+
+    "login.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:420px;margin:40px auto">
+  <h2>Login</h2>
+  <form method="post">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <label>Username</label><input name="username" autocomplete="username" required autofocus>
+    <label>Password</label><input type="password" name="password" required>
+    <div style="margin-top:16px"><button>Login</button></div>
+  </form>
+  <p class="muted">Demo accounts: admin/admin123 · librarian/lib123 · juan/student123</p>
+  <p class="muted">No account yet? <a href="{{ url_for('register') }}">Register</a></p>
+</div>
+{% endblock %}
+""",
+
+    "register.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:480px;margin:40px auto">
+  <h2>Create a Student Account</h2>
+  <form method="post">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <label>Full name *</label><input name="full_name" required>
+    <label>Username *</label><input name="username" minlength="3" maxlength="30" pattern="[A-Za-z]{3,30}" title="Use 3–30 letters only; no numbers or symbols." required>
+    <label>Password *</label><input type="password" name="password" minlength="8" autocomplete="new-password" required>
+    <label>Student ID</label><input name="student_id" placeholder="e.g. 2021-00123">
+    <label>Email</label><input type="email" name="email">
+    <div style="margin-top:16px"><button>Register</button></div>
+  </form>
+  <p class="muted">Already registered? <a href="{{ url_for('login') }}">Log in</a></p>
+</div>
+{% endblock %}
+""",
+
+    "books.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Search Books</h2>
+  <form class="search" method="get">
+    <input name="q" value="{{ q or '' }}"
+           placeholder="Search by title, author, ISBN or category">
+    <button>Search</button>
+  </form>
+  <table>
+    <thead>
+      <tr><th>Title</th><th>Author</th><th>Category</th><th>ISBN</th>
+          <th>Availability</th><th>Active holds</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for b in books %}
+      <tr>
+        <td><a href="{{ url_for('book_detail', book_id=b.id) }}">{{ b.title }}</a></td>
+        <td>{{ b.author }}</td>
+        <td>{{ b.category or '—' }}</td>
+        <td class="muted">{{ b.isbn or '—' }}</td>
+        <td>
+          {% if b.available_copies > 0 %}
+            <span class="tag done">{{ b.available_copies }} / {{ b.total_copies }} available</span>
+          {% else %}
+            <span class="tag cancelled">All copies out</span>
+          {% endif %}
+        </td>
+        <td>{{ b.pending_reservations }}</td>
+        <td><a class="btn small ghost" href="{{ url_for('book_detail', book_id=b.id) }}">View</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">No books matched your search.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+""",
+
+    "book_detail.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>{{ book.title }}</h2>
+  <p class="muted">{{ book.author }} · {{ book.category or 'Uncategorised' }}
+     · ISBN {{ book.isbn or '—' }}</p>
+
+  <div class="grid">
+    <div class="stat"><b>{{ book.available_copies }}/{{ book.total_copies }}</b>
+      <span>Copies available</span></div>
+    <div class="stat"><b>{{ pending_reservations }}</b><span>Active holds</span></div>
+    <div class="stat"><b>{{ queue_len }}</b><span>In borrow queue</span></div>
+  </div>
+
+  {% if session.get('role') == 'student' %}
+  <div class="row" style="margin-top:18px">
+    <form method="post" action="{{ url_for('reserve', book_id=book.id) }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <button class="btn">Reserve this book</button>
+    </form>
+    <form method="post" action="{{ url_for('queue_join') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="action" value="borrow">
+      <input type="hidden" name="book_id" value="{{ book.id }}">
+      <button class="btn ok">Join borrow queue</button>
+    </form>
+    <a class="btn ghost" href="{{ url_for('books') }}">Back to catalogue</a>
+  </div>
+  <p class="muted">A reservation asks the librarian to hold a copy for you.
+     Joining the borrow queue places you in line for the next available copy.
+     Reservations are served before ordinary borrowing.</p>
+  {% endif %}
+
+  <h3>Borrow queue for this book</h3>
+  <table>
+    <thead><tr><th>#</th><th>Student</th><th>Joined</th></tr></thead>
+    <tbody>
+      {% for q in queue %}
+      <tr><td>{{ loop.index }}</td><td>{{ q.full_name }}</td>
+          <td class="muted">{{ q.created_at }}</td></tr>
+      {% else %}
+      <tr><td colspan="3" class="muted">Nobody is waiting for this book.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+""",
+
+    "my_queue.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>My Position in the Queue</h2>
+  <p class="muted">{{ queue_len }} student(s) currently waiting. Borrow requests use a separate first-come-first-served queue for each book. Return requests use one first-come-first-served queue. Reservations take priority over ordinary borrowing for the same book.</p>
+  <table>
+    <thead><tr><th>Position</th><th>Action</th><th>Book</th><th>Joined</th><th></th></tr></thead>
+    <tbody>
+      {% for e in my_entries %}
+      <tr>
+        <td><b>#{{ e.position }}</b><div class="muted">{{ "per book" if e.action == "borrow" else "returns" }}</div><div class="muted">ETA {{ e.eta }}</div></td>
+        <td><span class="tag {{ 'borrowed' if e.action == 'borrow' else 'returned' }}">{{ e.action }}</span></td>
+        <td>{{ e.title or '—' }}</td>
+        <td class="muted">{{ e.created_at }}</td>
+        <td>
+          <form method="post" action="{{ url_for('queue_cancel', entry_id=e.id) }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small danger">Leave queue</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">You are not in the queue right now.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>My Reservations</h2>
+  <table>
+    <thead><tr><th>Book</th><th>Author</th><th>Placed</th><th>Status / pickup deadline</th></tr></thead>
+    <tbody>
+      {% for r in reservations %}
+      <tr>
+        <td>{{ r.title }}</td>
+        <td>{{ r.author }}</td>
+        <td class="muted">{{ r.created_at }}</td>
+        <td><span class="tag {{ r.status }}">{{ r.status }}</span>{% if r.expires_at %}<div class="muted">Pickup by {{ r.expires_at }}</div>{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">You have no reservations.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>My Borrowed Books</h2>
+  <table>
+    <thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Status</th><th>Queue</th></tr></thead>
+    <tbody>
+      {% for t in transactions %}
+      <tr>
+        <td>{{ t.title }}</td>
+        <td class="muted">{{ t.borrow_date }}</td>
+        <td class="muted">{{ t.due_date }}</td>
+        <td><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+        <td>
+          {% if t.status in ('borrowed', 'overdue') %}
+          <form method="post" action="{{ url_for('queue_join') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="return">
+            <input type="hidden" name="transaction_id" value="{{ t.id }}">
+            <button class="btn small">Join return queue</button>
+          </form>
+          {% else %}
+            <span class="muted">Returned {{ t.return_date or '' }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">You have not borrowed any books yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+""",
+
+    "librarian.html": """
+{% extends "base.html" %}
+{% block head %}<meta http-equiv="refresh" content="{{ refresh_seconds }}">{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>Library Overview</h2>
+  <div class="grid">
+    <div class="stat"><b>{{ stats.titles }}</b><span>Titles</span></div>
+    <div class="stat"><b>{{ stats.available }}</b><span>Copies on shelf</span></div>
+    <div class="stat"><b>{{ stats.borrowed }}</b><span>Books on loan</span></div>
+    <div class="stat"><b>{{ stats.overdue }}</b><span>Overdue</span></div>
+    <div class="stat"><b>{{ stats.waiting }}</b><span>In queue</span></div>
+    <div class="stat"><b>{{ stats.reservations }}</b><span>Active reservations</span></div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Queue Monitor</h2>
+  <p class="muted">Queue updates every {{ refresh_seconds }} seconds. ETA is an estimate only.</p>
+  <div class="row" style="margin:10px 0">
+    <a class="btn small {{ 'ok' if queue_filter == 'all' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='all') }}">All</a>
+    <a class="btn small {{ 'ok' if queue_filter == 'borrow' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='borrow') }}">Borrow</a>
+    <a class="btn small {{ 'ok' if queue_filter == 'return' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='return') }}">Return</a>
+  </div>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Student</th><th>Action</th><th>Book</th>
+          <th>Waiting</th><th>Est. wait</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for q in queue %}
+      <tr>
+        <td><b>#{{ q.position }}</b><div class="muted">{{ "per book" if q.action == "borrow" else "returns" }}</div></td>
+        <td>{{ q.full_name }}<div class="muted">{{ q.student_id or '—' }}</div></td>
+        <td><span class="tag {{ 'borrowed' if q.action == 'borrow' else 'returned' }}">
+            {{ q.action }}</span></td>
+        <td>{{ q.title or '—' }}</td>
+        <td class="muted">{{ q.waiting_for }}</td>
+        <td class="muted">{{ q.eta }}<div>{{ q.waiting_reason }}</div></td>
+        <td>
+          <div class="row">
+            <form method="post" action="{{ url_for('serve_queue', entry_id=q.id) }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok">Serve</button>
+            </form>
+            <form method="post" action="{{ url_for('queue_cancel', entry_id=q.id) }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Cancel</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">The queue is empty. 🎉</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Active Reservations (waiting / ready for pickup)</h2>
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Placed / expiry</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for r in reservations %}
+      <tr>
+        <td>{{ r.full_name }}<div class="muted">{{ r.student_id or '—' }}</div></td>
+        <td>{{ r.title }}</td>
+        <td class="muted">{{ r.created_at }}{% if r.expires_at %}<div>Expires {{ r.expires_at }}</div>{% endif %}</td>
+        <td><span class="tag {{ r.status }}">{{ r.status }}</span>{% if r.expires_at %}<div class="muted">Pickup by {{ r.expires_at }}</div>{% endif %}</td>
+        <td>
+          <div class="row">
+            <form method="post"
+                  action="{{ url_for('handle_reservation', res_id=r.id, decision='fulfill') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok" {{ "disabled" if r.status != "ready" }}>Fulfil &amp; issue</button>
+            </form>
+            <form method="post"
+                  action="{{ url_for('handle_reservation', res_id=r.id, decision='cancel') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Cancel</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">No active reservations.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Recent Transactions</h2>
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Borrowed</th><th>Due</th>
+               <th>Returned</th><th>Status</th></tr></thead>
+    <tbody>
+      {% for t in recent %}
+      <tr>
+        <td>{{ t.full_name }}</td>
+        <td>{{ t.title }}</td>
+        <td class="muted">{{ t.borrow_date }}</td>
+        <td class="muted">{{ t.due_date }}</td>
+        <td class="muted">{{ t.return_date or '—' }}</td>
+        <td><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No transactions yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+""",
+
+    "admin_books.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Add a Book</h2>
+  <form method="post">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <div class="grid">
+      <div><label>Title *</label><input name="title" required></div>
+      <div><label>Author *</label><input name="author" required></div>
+      <div><label>ISBN</label><input name="isbn"></div>
+      <div><label>Category</label><input name="category"></div>
+      <div><label>Copies</label>
+        <input type="number" name="total_copies" value="1" min="1" max="10000"></div>
+      <div style="display:flex;align-items:flex-end"><button class="btn">Add book</button></div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Book Inventory</h2>
+  <table>
+    <thead><tr><th>Title</th><th>Author</th><th>Category</th><th>ISBN</th>
+               <th>Available</th><th></th></tr></thead>
+    <tbody>
+      {% for b in books %}
+      <tr>
+        <td>{{ b.title }}</td>
+        <td>{{ b.author }}</td>
+        <td>{{ b.category or '—' }}</td>
+        <td class="muted">{{ b.isbn or '—' }}</td>
+        <td>{{ b.available_copies }} / {{ b.total_copies }}</td>
+        <td>
+          <div class="row">
+            <a class="btn small ghost"
+               href="{{ url_for('admin_book_edit', book_id=b.id) }}">Edit</a>
+            <form method="post" action="{{ url_for('admin_book_delete', book_id=b.id) }}"
+                  onsubmit="return confirm('Delete this book?');">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Delete</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">The inventory is empty.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+""",
+
+    "book_form.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:600px">
+  <h2>Edit Book</h2>
+  <form method="post">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <label>Title *</label><input name="title" value="{{ book.title }}" required>
+    <label>Author *</label><input name="author" value="{{ book.author }}" required>
+    <label>ISBN</label><input name="isbn" value="{{ book.isbn or '' }}">
+    <label>Category</label><input name="category" value="{{ book.category or '' }}">
+    <label>Total copies</label>
+    <input type="number" name="total_copies" min="1" max="10000" value="{{ book.total_copies }}">
+    <div style="margin-top:16px" class="row">
+      <button class="btn">Save changes</button>
+      <a class="btn ghost" href="{{ url_for('admin_books') }}">Cancel</a>
+    </div>
+  </form>
+  <p class="muted">Copies currently unavailable (on loan or held): {{ book.total_copies - book.available_copies }}</p>
+</div>
+{% endblock %}
+""",
+
+    "admin_users.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Users</h2>
+  <table>
+    <thead><tr><th>Name</th><th>Username</th><th>Student ID</th><th>Email</th>
+               <th>On loan</th><th>Role</th></tr></thead>
+    <tbody>
+      {% for u in users %}
+      <tr>
+        <td>{{ u.full_name }}</td>
+        <td class="muted">{{ u.username }}</td>
+        <td class="muted">{{ u.student_id or '—' }}</td>
+        <td class="muted">{{ u.email or '—' }}</td>
+        <td>{{ u.on_loan }}</td>
+        <td>
+          {% if u.id == session.get('user_id') %}
+            <span class="tag">{{ u.role }}</span>
+          {% else %}
+            <form method="post" class="row">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="user_id" value="{{ u.id }}">
+              <select name="role" style="width:auto">
+                {% for role in ['student', 'librarian', 'admin'] %}
+                <option value="{{ role }}" {{ 'selected' if u.role == role }}>{{ role }}</option>
+                {% endfor %}
+              </select>
+              <button class="btn small">Update</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+""",
+
+    "error.html": """
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="text-align:center;padding:48px">
+  <h2>{{ code }}</h2>
+  <p class="muted">{{ message }}</p>
+  <a class="btn" href="{{ url_for('home') }}">Back to home</a>
+</div>
+{% endblock %}
+""",
 }
 
-# (Templates are exactly what you posted — they don't need changes.)
+app.jinja_loader = DictLoader(TEMPLATES)
 
 
 # --------------------------------------------------------------------------

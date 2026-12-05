@@ -8,7 +8,8 @@ Features
   * Public registration creates STUDENT accounts only (strong password +
     password confirmation required; no email collected)
   * Full name accepts letters and spaces only, username accepts letters only,
-    and student ID accepts digits only (checked in the browser and on the server)
+    and student ID accepts digits and dashes only (checked in the browser and
+    on the server)
   * Librarian and admin accounts can only be created by an existing admin
   * Book inventory: search, view availability, admin CRUD
   * Book reservations (pending -> ready -> fulfilled / cancelled / expired)
@@ -149,8 +150,9 @@ PASSWORD_MAX_LENGTH = 128
 # Full name: letters (including accented ones such as ñ) separated by single
 # spaces. No numbers or symbols.
 FULL_NAME_RE = re.compile(r"^[^\W\d_]+(?: [^\W\d_]+)*$")
-# Student ID: digits only (ASCII 0-9), up to 30 of them.
-STUDENT_ID_RE = re.compile(r"^[0-9]{1,30}$")
+# Student ID: digits (ASCII 0-9) with single dashes between digit groups,
+# e.g. 2021-00123. Must start and end with a digit; up to 30 characters.
+STUDENT_ID_RE = re.compile(r"^(?=.{1,30}$)[0-9]+(?:-[0-9]+)*$")
 
 
 def password_problem(password):
@@ -1067,8 +1069,9 @@ def register():
             flash("Full name may contain letters and spaces only. "
                   "Numbers and symbols are not allowed.", "error")
         elif student_id and not STUDENT_ID_RE.match(student_id):
-            flash("Student ID must contain numbers only (no letters, "
-                  "spaces or symbols), up to 30 digits.", "error")
+            flash("Student ID may contain numbers and dashes only (for example "
+                  "2021-00123), up to 30 characters. No letters, spaces or "
+                  "other symbols.", "error")
         elif db.execute("SELECT 1 FROM users WHERE lower(username)=lower(?)",
                         (username,)).fetchone():
             flash("That username is already taken.", "error")
@@ -2799,9 +2802,10 @@ TEMPLATES = {
       <label for="confirm_password">Confirm password *</label>
       <input id="confirm_password" type="password" name="confirm_password" maxlength="128" autocomplete="new-password" required>
       <label for="student_id">Student ID</label>
-      <input id="student_id" name="student_id" maxlength="30" inputmode="numeric"
-             pattern="[0-9]{1,30}" title="Numbers only." placeholder="e.g. 202100123">
-      <div class="hint">Numbers only. No letters, spaces or symbols.</div>
+      <input id="student_id" name="student_id" maxlength="30"
+             pattern="[0-9]+(-[0-9]+)*" title="Numbers and dashes only, for example 2021-00123."
+             placeholder="e.g. 2021-00123">
+      <div class="hint">Numbers and dashes only. No letters, spaces or other symbols.</div>
       <div style="margin-top:22px"><button class="btn block">Create account</button></div>
     </form>
     <p class="muted" style="margin-top:18px">Already registered? <a href="{{ url_for('login') }}">Sign in</a></p>
@@ -2829,7 +2833,7 @@ TEMPLATES = {
     }
     restrict('full_name', /[^A-Za-zÀ-ÖØ-öø-ÿ ]/g);  // letters and spaces
     restrict('username', /[^A-Za-z]/g);              // letters only
-    restrict('student_id', /[^0-9]/g);               // digits only
+    restrict('student_id', /[^0-9-]/g);              // digits and dashes
   })();
 </script>
 {% endblock %}

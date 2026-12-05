@@ -14,13 +14,24 @@ Features
   * Librarian dashboard: live queue monitor, serve / cancel entries,
     confirm reservations, overdue tracking, recent activity
   * Admin panel: manage books, user roles, and delete accounts
-  * NEW: borrow limit per student (MAX_ACTIVE_LOANS)
-  * NEW: overdue fines (FINE_PER_DAY) with a "mark paid" action for staff;
+  * Borrow limit per student (MAX_ACTIVE_LOANS)
+  * Overdue fines (FINE_PER_DAY) with a "mark paid" action for staff;
     borrowing is blocked while unpaid fines exceed MAX_UNPAID_FINE
-  * NEW: loan renewals (MAX_RENEWALS) unless another student has reserved
-  * NEW: change password; admin "reset password" (temporary password, must be
+  * Loan renewals (MAX_RENEWALS) unless another student has reserved
+  * Change password; admin "reset password" (temporary password, must be
     changed at next sign-in); the built-in default admin password must be
     changed on first login
+
+  * NEW: students can cancel their own reservations
+  * NEW: "Issue & Return" desk page for walk-in checkout and return
+  * NEW: in-app notifications (reservation ready/expired, due soon, overdue)
+  * NEW: audit log of staff / admin actions (admin page)
+  * NEW: fines are stored at return time (changing FINE_PER_DAY no longer
+    rewrites history); admins can waive a fine; accounts with unpaid fines
+    cannot be deleted
+  * NEW: login throttling stored in the database (works on serverless)
+  * NEW: pagination on long lists
+  * NEW: reports page with CSV export
 
 Run:
     pip install -r requirements.txt
@@ -31,10 +42,16 @@ Run:
     open http://127.0.0.1:5000
 
 The initial administrator is created from ADMIN_USERNAME and ADMIN_PASSWORD environment variables. Students register themselves; the admin promotes librarians from the Users page.
+
+Database changes are applied automatically at start-up by init_db():
+new tables (notifications, audit_log, login_attempts) and new columns
+(transactions.fine_amount, transactions.fine_waived). Existing data is kept.
 """
 
+import csv
 import functools
 import hmac
+import io
 import os
 import re
 import secrets
@@ -47,7 +64,7 @@ from psycopg2.extras import RealDictCursor
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
-from flask import (Flask, abort, flash, g, redirect, render_template,
+from flask import (Flask, Response, abort, flash, g, redirect, render_template,
                    request, session, url_for)
 from jinja2 import DictLoader
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -73,6 +90,10 @@ MAX_RENEWALS = 1         # times one loan can be extended
 FINE_PER_DAY = 5         # pesos per day overdue
 MAX_UNPAID_FINE = 100    # borrowing is blocked when unpaid fines exceed this
 
+DUE_SOON_DAYS = 2        # "due soon" notification window
+PER_PAGE = 20            # rows per page on long lists
+NOTIFICATION_KEEP_DAYS = 60
+
 # Usernames that students may not register (prevents look-alike staff names).
 # Built-in administrator login (override with ADMIN_USERNAME / ADMIN_PASSWORD).
 DEFAULT_ADMIN_USERNAME = "LibAdmin"
@@ -90,7 +111,7 @@ _LEGACY_DEMO_ACCOUNTS = (
     ("ana", "student123"),
 )
 
-# REFINED: never run a public deployment with the well-known development key
+# Never run a public deployment with the well-known development key
 # (anyone could forge an admin session with it).
 _secret_key = os.environ.get("SECRET_KEY")
 if not _secret_key:
@@ -107,16 +128,16 @@ app.config.update(
     SESSION_COOKIE_NAME="lqs_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    # REFINED: secure cookies are the default on Vercel (always HTTPS).
+    # Secure cookies are the default on Vercel (always HTTPS).
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE",
                                          "1" if ON_VERCEL else "0") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
 )
 
-# Login throttling (in-memory; per-process. Good enough for a single-instance demo.)
+# Login throttling (stored in the login_attempts table so it works across
+# serverless instances).
 LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_ATTEMPTS = 5
-_login_attempts = {}  # (ip, username) -> [timestamps]
 _DUMMY_HASH = generate_password_hash("not-a-real-password")
 
 PASSWORD_MIN_LENGTH = 8
@@ -202,6 +223,8 @@ class PgConnWrapper:
         if upper.startswith("PRAGMA"):
             return PgCursorWrapper(self._conn.cursor())
 
+        # NOTE: SQL passed through here must not contain a literal "?" or "%"
+        # (they are placeholders) and "MIN(" is rewritten to "LEAST(".
         pg_sql = query.replace("?", "%s")
         pg_sql = re.sub(r"\bMIN\s*\(", "LEAST(", pg_sql, flags=re.IGNORECASE)
 
@@ -283,7 +306,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     status TEXT NOT NULL DEFAULT 'borrowed'
         CHECK (status IN ('borrowed','returned','overdue')),
     renewals INTEGER NOT NULL DEFAULT 0,
-    fine_paid INTEGER NOT NULL DEFAULT 0
+    fine_paid INTEGER NOT NULL DEFAULT 0,
+    fine_amount INTEGER NOT NULL DEFAULT 0,
+    fine_waived INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS reservations (
@@ -308,6 +333,34 @@ CREATE TABLE IF NOT EXISTS queue_entries (
     created_at TEXT NOT NULL,
     served_at TEXT,
     served_by BIGINT REFERENCES users(id)
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    message TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'info',
+    link TEXT,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    dedupe_key TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    actor_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    actor_name TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    details TEXT
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id BIGSERIAL PRIMARY KEY,
+    ip TEXT NOT NULL,
+    username TEXT NOT NULL,
+    attempted_at DOUBLE PRECISION NOT NULL
 );
 """
 
@@ -339,6 +392,12 @@ def init_db():
             ("transactions", "fine_paid",
              "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS "
              "fine_paid INTEGER NOT NULL DEFAULT 0"),
+            ("transactions", "fine_amount",
+             "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS "
+             "fine_amount INTEGER NOT NULL DEFAULT 0"),
+            ("transactions", "fine_waived",
+             "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS "
+             "fine_waived INTEGER NOT NULL DEFAULT 0"),
             ("reservations", "ready_at",
              "ALTER TABLE reservations ADD COLUMN IF NOT EXISTS ready_at TEXT"),
             ("reservations", "expires_at",
@@ -347,6 +406,14 @@ def init_db():
         for table, column, ddl in migrations:
             if column not in _pg_columns(conn, table):
                 conn.execute(ddl)
+                if (table, column) == ("transactions", "fine_amount"):
+                    # One-time backfill: freeze the fine of loans that were
+                    # already returned, using the current daily rate.
+                    conn.execute(
+                        "UPDATE transactions SET fine_amount = "
+                        "GREATEST(0, (return_date::date - due_date::date)) "
+                        f"* {int(FINE_PER_DAY)} WHERE return_date IS NOT NULL"
+                    )
 
         for statement in (
             "CREATE INDEX IF NOT EXISTS idx_queue_waiting_order "
@@ -357,6 +424,12 @@ def init_db():
             "ON reservations(book_id, status, created_at, id)",
             "CREATE INDEX IF NOT EXISTS idx_transactions_user_book_status "
             "ON transactions(user_id, book_id, status)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe "
+            "ON notifications(user_id, dedupe_key)",
+            "CREATE INDEX IF NOT EXISTS idx_notifications_user "
+            "ON notifications(user_id, read_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_login_attempts_lookup "
+            "ON login_attempts(ip, username, attempted_at)",
         ):
             conn.execute(statement)
 
@@ -414,13 +487,21 @@ def parse_int(value, default=None, min_val=None, max_val=None):
 
 
 def like_pattern(text):
-    """REFINED: escape LIKE wildcards so a search for '%' or '_' is literal."""
+    """Escape LIKE wildcards so a search for '%' or '_' is literal."""
     escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
 
 
+def page_info(total, per_page=PER_PAGE):
+    """Pagination values for the current ?page= argument."""
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(parse_int(request.args.get("page"), default=1, min_val=1), pages)
+    return {"page": page, "pages": pages, "per_page": per_page,
+            "offset": (page - 1) * per_page, "total": total}
+
+
 def redirect_back(fallback="home"):
-    """REFINED: only follow the Referer if it points back to this site."""
+    """Only follow the Referer if it points back to this site."""
     ref = request.referrer
     if ref:
         parsed = urlparse(ref)
@@ -451,15 +532,35 @@ def fine_for(due_date, return_date=None):
     return max(0, (end - due).days) * FINE_PER_DAY
 
 
+def loan_fine(row):
+    """Current fine for a transaction row.
+
+    Returned loans use the fine stored at return time (so changing
+    FINE_PER_DAY never rewrites history); loans still out grow daily.
+    Waived fines count as zero.
+    """
+    if row["fine_waived"]:
+        return 0
+    if row["return_date"]:
+        return row["fine_amount"] or 0
+    return fine_for(row["due_date"])
+
+
+# SQL condition for "this loan carries an unpaid fine" (alias-free columns).
+_UNPAID_CONDITION = (
+    "fine_paid=0 AND fine_waived=0 AND "
+    "((return_date IS NOT NULL AND fine_amount>0) "
+    " OR (return_date IS NULL AND due_date < ?))"
+)
+
+
 def unpaid_fines(db, user_id):
     """Total of this student's unpaid fines (returned-late and still-overdue)."""
     rows = db.execute(
-        "SELECT due_date, return_date FROM transactions "
-        "WHERE user_id=? AND fine_paid=0 AND "
-        "((return_date IS NOT NULL AND return_date > due_date) "
-        " OR (return_date IS NULL AND due_date < ?))",
+        "SELECT due_date, return_date, fine_amount, fine_waived FROM transactions "
+        "WHERE user_id=? AND " + _UNPAID_CONDITION,
         (user_id, today_iso())).fetchall()
-    return sum(fine_for(r["due_date"], r["return_date"]) for r in rows)
+    return sum(loan_fine(r) for r in rows)
 
 
 def active_loan_count(db, user_id):
@@ -498,6 +599,48 @@ def humanize_since(iso_string):
     return f"{hours // 24} day(s)"
 
 
+# ---- Audit log and notifications -------------------------------------------
+def audit(db, action, target=None, details=None):
+    """Record who did what. Call it before commit so it is part of the action."""
+    db.execute(
+        "INSERT INTO audit_log(created_at, actor_id, actor_name, action, target, details) "
+        "VALUES (?,?,?,?,?,?)",
+        (now_iso(), session.get("user_id"), session.get("username"), action,
+         (target or "")[:200] or None, (details or "")[:500] or None))
+
+
+def notify(db, user_id, message, kind="info", link="/my/queue", dedupe=None):
+    """Create an in-app notification (ignored if the dedupe key already exists)."""
+    db.execute(
+        "INSERT INTO notifications(user_id, message, kind, link, created_at, dedupe_key) "
+        "VALUES (?,?,?,?,?,?) ON CONFLICT (user_id, dedupe_key) DO NOTHING",
+        (user_id, message[:500], kind, link, now_iso(), dedupe))
+
+
+def generate_due_notifications(db):
+    """Create 'due soon' and 'overdue' notices for every active loan (idempotent)."""
+    today = datetime.now().date()
+    now = now_iso()
+    db.execute(
+        "INSERT INTO notifications(user_id, message, kind, link, created_at, dedupe_key) "
+        "SELECT t.user_id, 'Overdue: “' || b.title || '” was due on ' || t.due_date || "
+        "'. Please return it; a fine of ₱' || ? || ' per day applies.', "
+        "'error', '/my/queue', ?, 'overdue-' || t.id "
+        "FROM transactions t JOIN books b ON b.id=t.book_id "
+        "WHERE t.status IN ('borrowed','overdue') AND t.due_date < ? "
+        "ON CONFLICT (user_id, dedupe_key) DO NOTHING",
+        (str(FINE_PER_DAY), now, today.isoformat()))
+    db.execute(
+        "INSERT INTO notifications(user_id, message, kind, link, created_at, dedupe_key) "
+        "SELECT t.user_id, 'Due soon: “' || b.title || '” is due on ' || t.due_date || '.', "
+        "'warn', '/my/queue', ?, 'due-' || t.id || '-' || t.due_date "
+        "FROM transactions t JOIN books b ON b.id=t.book_id "
+        "WHERE t.status='borrowed' AND t.due_date >= ? AND t.due_date <= ? "
+        "ON CONFLICT (user_id, dedupe_key) DO NOTHING",
+        (now, today.isoformat(),
+         (today + timedelta(days=DUE_SOON_DAYS)).isoformat()))
+
+
 def csrf_token():
     token = session.get("_csrf_token")
     if not token:
@@ -508,8 +651,18 @@ def csrf_token():
 
 @app.context_processor
 def inject_globals():
+    unread = 0
+    if "user_id" in session:
+        try:
+            unread = get_db().execute(
+                "SELECT COUNT(*) AS c FROM notifications "
+                "WHERE user_id=? AND read_at IS NULL",
+                (session["user_id"],)).fetchone()["c"]
+        except Exception:
+            unread = 0
     return {"csrf_token": csrf_token, "loan_days": LOAN_DAYS,
             "hold_hours": RESERVATION_HOLD_HOURS, "fine_for": fine_for,
+            "loan_fine": loan_fine, "unread_count": unread,
             "fine_per_day": FINE_PER_DAY, "max_renewals": MAX_RENEWALS,
             "max_loans": MAX_ACTIVE_LOANS, "max_fine": MAX_UNPAID_FINE}
 
@@ -549,7 +702,7 @@ def set_security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    # REFINED: don't let browsers/proxies cache pages with personal data.
+    # Don't let browsers/proxies cache pages with personal data.
     if "user_id" in session:
         response.headers.setdefault("Cache-Control", "no-store")
     if app.config["SESSION_COOKIE_SECURE"]:
@@ -582,11 +735,10 @@ def allocate_reservations(db, book_id):
     allocated = []
     while True:
         stock = db.execute(
-            "SELECT available_copies FROM books WHERE id=?", (book_id,)
+            "SELECT available_copies, title FROM books WHERE id=?", (book_id,)
         ).fetchone()
         if not stock or stock["available_copies"] < 1:
             break
-        # REFINED: reuse the shared helper instead of a duplicated query.
         candidate = next_pending_reservation(db, book_id)
         if not candidate:
             break
@@ -603,6 +755,10 @@ def allocate_reservations(db, book_id):
             "UPDATE reservations SET status='ready',ready_at=?,expires_at=? "
             "WHERE id=? AND status='pending'", (ready, expiry, candidate["id"])
         )
+        notify(db, candidate["user_id"],
+               f"Your reservation is ready: “{stock['title']}”. Collect it at the "
+               f"desk within {RESERVATION_HOLD_HOURS} hours.",
+               kind="success", dedupe=f"res-ready-{candidate['id']}")
         allocated.append(candidate["id"])
     return allocated
 
@@ -610,12 +766,13 @@ def allocate_reservations(db, book_id):
 def refresh_reservations(db):
     """Expire holds, return their copies to stock, then allocate in FCFS order."""
     expired = db.execute(
-        "SELECT id,book_id FROM reservations WHERE status='ready' "
-        "AND expires_at IS NOT NULL AND expires_at<=?", (now_iso(),)
+        "SELECT r.id, r.book_id, r.user_id, b.title FROM reservations r "
+        "JOIN books b ON b.id=r.book_id WHERE r.status='ready' "
+        "AND r.expires_at IS NOT NULL AND r.expires_at<=?", (now_iso(),)
     ).fetchall()
     affected = set()
     for item in expired:
-        # REFINED: only restore the copy if *this* call expired the hold, so two
+        # Only restore the copy if *this* call expired the hold, so two
         # concurrent refreshes can never return the same copy to stock twice.
         changed = db.execute(
             "UPDATE reservations SET status='expired' "
@@ -625,6 +782,10 @@ def refresh_reservations(db):
                 "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
                 "WHERE id=?", (item["book_id"],)
             )
+            notify(db, item["user_id"],
+                   f"Your reservation for “{item['title']}” expired because it "
+                   "was not collected in time.",
+                   kind="error", dedupe=f"res-expired-{item['id']}")
             affected.add(item["book_id"])
     pending_ids = {r["book_id"] for r in db.execute(
         "SELECT DISTINCT book_id FROM reservations WHERE status='pending'"
@@ -634,28 +795,53 @@ def refresh_reservations(db):
 
 
 def run_maintenance(db):
-    """REFINED: run overdue/expiry housekeeping inside one write transaction.
-
-    Previously GET handlers did these writes in an implicit deferred
-    transaction, which could race with other requests.
-    """
+    """Run overdue/expiry/notification housekeeping inside one write transaction."""
     try:
         db.execute("BEGIN IMMEDIATE")
         refresh_overdue(db)
         refresh_reservations(db)
+        generate_due_notifications(db)
+        cutoff = (datetime.now() - timedelta(days=NOTIFICATION_KEEP_DAYS)
+                  ).isoformat(timespec="seconds")
+        db.execute("DELETE FROM notifications WHERE read_at IS NOT NULL "
+                   "AND created_at < ?", (cutoff,))
+        db.execute("DELETE FROM login_attempts WHERE attempted_at < ?",
+                   (time.time() - 3600,))
         db.commit()
     except Exception:
         db.rollback()
         raise
 
 
-def annotate_queue(db, waiting):
-    """REFINED: compute queue positions, ETAs and wait reasons in one pass.
+def complete_return(db, tx, returned_on):
+    """Mark a loan returned and freeze its fine.
 
-    `waiting` must be ordered by (created_at, id). This replaces the old
-    queue_position() helper, which ran 2 extra queries per row (N+1) and also
-    counted *ready* reservations as "ahead" of a borrower even though a ready
-    hold has already taken its copy out of stock and blocks nobody.
+    Returns the fine in pesos, or None if the loan was already returned.
+    Call inside a BEGIN IMMEDIATE transaction.
+    """
+    late_fine = fine_for(tx["due_date"], returned_on)
+    updated = db.execute(
+        "UPDATE transactions SET status='returned', return_date=?, fine_amount=? "
+        "WHERE id=? AND status IN ('borrowed','overdue')",
+        (returned_on, late_fine, tx["id"]))
+    if updated.rowcount != 1:
+        return None
+    db.execute(
+        "UPDATE books SET available_copies=MIN(available_copies+1,total_copies) "
+        "WHERE id=?", (tx["book_id"],))
+    allocate_reservations(db, tx["book_id"])
+    if late_fine:
+        notify(db, tx["user_id"],
+               f"“{tx['title']}” was returned late. Fine due at the desk: ₱{late_fine}.",
+               kind="warn", dedupe=f"fine-{tx['id']}")
+    return late_fine
+
+
+def annotate_queue(db, waiting):
+    """Compute queue positions, ETAs and wait reasons in one pass.
+
+    `waiting` must be ordered by (created_at, id). Ready reservations are not
+    counted as "ahead": a ready hold has already taken its copy out of stock.
     """
     pending = {r["book_id"]: r["c"] for r in db.execute(
         "SELECT book_id, COUNT(*) AS c FROM reservations "
@@ -763,8 +949,6 @@ def bootstrap_admin(conn):
          None, None, 0 if os.environ.get("ADMIN_PASSWORD") else 1))
 
 
-
-
 # --------------------------------------------------------------------------
 # Access-control decorators
 # --------------------------------------------------------------------------
@@ -793,32 +977,36 @@ def role_required(*roles):
 
 
 # --------------------------------------------------------------------------
-# Login throttling helpers
+# Login throttling helpers (database-backed)
 # --------------------------------------------------------------------------
-def _login_key(username):
-    # REFINED: key on client + username so one attacker cannot lock a real
-    # user out of their own account from a different address.
-    return (request.remote_addr or "?", username.lower())
+def _client_ip():
+    # Vercel overwrites X-Forwarded-For, so its first entry is the real client.
+    if ON_VERCEL:
+        fwd = request.headers.get("X-Forwarded-For", "")
+        if fwd:
+            return fwd.split(",")[0].strip()[:64]
+    return (request.remote_addr or "?")[:64]
 
 
-def _login_rate_limited(key):
-    now = time.time()
-    cutoff = now - LOGIN_WINDOW_SECONDS
-    # REFINED: prune stale keys so the dict cannot grow without bound.
-    if len(_login_attempts) > 5000:
-        for k in [k for k, v in _login_attempts.items()
-                  if not v or v[-1] <= cutoff]:
-            _login_attempts.pop(k, None)
-    attempts = [t for t in _login_attempts.get(key, []) if t > cutoff]
-    if attempts:
-        _login_attempts[key] = attempts
-    else:
-        _login_attempts.pop(key, None)
-    return len(attempts) >= LOGIN_MAX_ATTEMPTS
+def _login_rate_limited(db, ip, username):
+    # Keyed on client + username so one attacker cannot lock a real user out
+    # of their own account from a different address.
+    cutoff = time.time() - LOGIN_WINDOW_SECONDS
+    row = db.execute(
+        "SELECT COUNT(*) AS c FROM login_attempts "
+        "WHERE ip=? AND username=? AND attempted_at>?",
+        (ip, username.lower()[:64], cutoff)).fetchone()
+    return row["c"] >= LOGIN_MAX_ATTEMPTS
 
 
-def _record_login_attempt(key):
-    _login_attempts.setdefault(key, []).append(time.time())
+def _record_login_attempt(db, ip, username):
+    db.execute("INSERT INTO login_attempts(ip, username, attempted_at) VALUES (?,?,?)",
+               (ip, username.lower()[:64], time.time()))
+
+
+def _clear_login_attempts(db, ip, username):
+    db.execute("DELETE FROM login_attempts WHERE ip=? AND username=?",
+               (ip, username.lower()[:64]))
 
 
 # --------------------------------------------------------------------------
@@ -867,7 +1055,6 @@ def register():
             flash("Full name is too long.", "error")
         elif student_id and len(student_id) > 30:
             flash("Student ID is too long.", "error")
-        # REFINED: usernames are compared case-insensitively.
         elif db.execute("SELECT 1 FROM users WHERE lower(username)=lower(?)",
                         (username,)).fetchone():
             flash("That username is already taken.", "error")
@@ -883,7 +1070,7 @@ def register():
                      full_name, student_id, None))
                 db.commit()
             except psycopg2.IntegrityError:
-                # REFINED: two simultaneous sign-ups used to cause a 500.
+                # Two simultaneous sign-ups used to cause a 500.
                 db.rollback()
                 flash("That username or student ID is already registered.", "error")
             else:
@@ -899,19 +1086,19 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        key = _login_key(username)
-        if _login_rate_limited(key):
+        db = get_db()
+        ip = _client_ip()
+        if _login_rate_limited(db, ip, username):
             flash("Too many login attempts. Please wait a few minutes.", "error")
             return render_template("login.html")
-        db = get_db()
         user = db.execute("SELECT * FROM users WHERE username=?",
                           (username,)).fetchone()
-        # REFINED: always do one hash check so response time does not reveal
+        # Always do one hash check so response time does not reveal
         # whether the username exists.
         hash_to_check = user["password_hash"] if user else _DUMMY_HASH
         valid = check_password_hash(hash_to_check, password)
         if user and valid:
-            _login_attempts.pop(key, None)
+            _clear_login_attempts(db, ip, username)
             session.clear()
             session.permanent = True
             session["user_id"] = user["id"]
@@ -921,9 +1108,13 @@ def login():
             if user["must_change_password"]:
                 flash("Please set a new password before continuing.", "info")
                 return redirect(url_for("change_password"))
+            try:  # create due-soon / overdue notices right away
+                run_maintenance(db)
+            except Exception:
+                pass
             flash(f"Welcome back, {user['full_name']}!", "success")
             return redirect(url_for("home"))
-        _record_login_attempt(key)
+        _record_login_attempt(db, ip, username)
         flash("Invalid username or password.", "error")
     return render_template("login.html")
 
@@ -964,6 +1155,26 @@ def change_password():
 
 
 # --------------------------------------------------------------------------
+# Notifications
+# --------------------------------------------------------------------------
+@app.route("/notifications")
+@login_required
+def notifications():
+    db = get_db()
+    try:
+        run_maintenance(db)
+    except Exception:
+        pass
+    rows = db.execute(
+        "SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50",
+        (session["user_id"],)).fetchall()
+    items = [dict(r, is_new=r["read_at"] is None) for r in rows]
+    db.execute("UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL",
+               (now_iso(), session["user_id"]))
+    return render_template("notifications.html", items=items)
+
+
+# --------------------------------------------------------------------------
 # Book catalogue
 # --------------------------------------------------------------------------
 @app.route("/books")
@@ -971,22 +1182,25 @@ def change_password():
 def books():
     query = request.args.get("q", "").strip()[:100]
     db = get_db()
+    where = ""
+    params = []
+    if query:
+        where = (" WHERE b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
+                 "OR b.isbn LIKE ? ESCAPE '\\' OR b.category LIKE ? ESCAPE '\\'")
+        like = like_pattern(query)
+        params = [like, like, like, like]
+    total = db.execute("SELECT COUNT(*) AS c FROM books b" + where,
+                       params).fetchone()["c"]
+    pg = page_info(total)
     sql = """
         SELECT b.*,
                (SELECT COUNT(*) FROM reservations r
                 WHERE r.book_id = b.id AND r.status IN ('pending','ready')
                ) AS pending_reservations
         FROM books b
-    """
-    params = []
-    if query:
-        sql += (" WHERE b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
-                "OR b.isbn LIKE ? ESCAPE '\\' OR b.category LIKE ? ESCAPE '\\'")
-        like = like_pattern(query)
-        params = [like, like, like, like]
-    sql += " ORDER BY b.title"
-    rows = db.execute(sql, params).fetchall()
-    return render_template("books.html", books=rows, q=query)
+    """ + where + " ORDER BY b.title LIMIT ? OFFSET ?"
+    rows = db.execute(sql, params + [pg["per_page"], pg["offset"]]).fetchall()
+    return render_template("books.html", books=rows, q=query, pg=pg)
 
 
 @app.route("/books/<int:book_id>")
@@ -1020,7 +1234,7 @@ def book_detail(book_id):
 
 
 @app.post("/books/<int:book_id>/reserve")
-@role_required("student")  # REFINED: enforce server-side what the UI already implies.
+@role_required("student")
 def reserve(book_id):
     db = get_db()
     book = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
@@ -1057,7 +1271,6 @@ def reserve(book_id):
                 "VALUES (?,?,'pending',?)", (book_id, uid, now_iso())
             )
             allocate_reservations(db, book_id)
-            # REFINED: read back the row we just inserted via lastrowid.
             status = db.execute(
                 "SELECT status FROM reservations WHERE id=?", (cur.lastrowid,)
             ).fetchone()["status"]
@@ -1072,6 +1285,38 @@ def reserve(book_id):
         db.rollback()
         raise
     return redirect(url_for("book_detail", book_id=book_id))
+
+
+@app.post("/reservations/<int:res_id>/cancel")
+@role_required("student")
+def reservation_cancel(res_id):
+    """Let a student cancel their own pending or ready reservation."""
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        refresh_reservations(db)
+        res = db.execute(
+            """SELECT r.*, b.title FROM reservations r JOIN books b ON b.id=r.book_id
+               WHERE r.id=? AND r.user_id=? AND r.status IN ('pending','ready')""",
+            (res_id, session["user_id"])).fetchone()
+        if res is None:
+            db.rollback()
+            flash("That reservation is no longer active.", "error")
+        else:
+            if res["status"] == "ready":
+                # A ready hold had taken a copy off the shelf: give it back.
+                db.execute(
+                    "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
+                    "WHERE id=?", (res["book_id"],))
+            db.execute("UPDATE reservations SET status='cancelled' "
+                       "WHERE id=? AND status IN ('pending','ready')", (res_id,))
+            allocate_reservations(db, res["book_id"])
+            db.commit()
+            flash(f"Reservation for “{res['title']}” cancelled.", "info")
+    except Exception:
+        db.rollback()
+        raise
+    return redirect(url_for("my_queue"))
 
 
 @app.post("/queue/join")
@@ -1168,12 +1413,15 @@ def queue_cancel(entry_id):
         else:
             db.execute("UPDATE queue_entries SET status='cancelled' "
                        "WHERE id=? AND status='waiting'", (entry_id,))
+            if entry["user_id"] != session["user_id"]:
+                audit(db, "queue.remove", f"queue#{entry_id}",
+                      f"{entry['action']} entry of user #{entry['user_id']}")
             db.commit()
             flash("Queue entry cancelled.", "info")
     except Exception:
         db.rollback()
         raise
-    return redirect_back()  # REFINED: no more blind redirect to the Referer header.
+    return redirect_back()
 
 
 @app.post("/loans/<int:tx_id>/renew")
@@ -1264,12 +1512,12 @@ def librarian_dashboard():
         """SELECT t.*,b.title,u.full_name FROM transactions t
            JOIN books b ON b.id=t.book_id JOIN users u ON u.id=t.user_id
            ORDER BY t.borrow_date DESC,t.id DESC LIMIT 15""").fetchall()
-    fines = [{**dict(r), "fine": fine_for(r["due_date"], r["return_date"])}
+    fines = [{**dict(r), "fine": loan_fine(r)}
              for r in db.execute(
         """SELECT t.*,b.title,u.full_name,u.student_id FROM transactions t
            JOIN books b ON b.id=t.book_id JOIN users u ON u.id=t.user_id
-           WHERE t.fine_paid=0 AND
-             ((t.return_date IS NOT NULL AND t.return_date > t.due_date)
+           WHERE t.fine_paid=0 AND t.fine_waived=0 AND
+             ((t.return_date IS NOT NULL AND t.fine_amount>0)
               OR (t.return_date IS NULL AND t.due_date < ?))
            ORDER BY t.due_date""", (today_iso(),)).fetchall()]
     stats = {
@@ -1361,20 +1609,12 @@ def serve_queue(entry_id):
                 db.rollback()
                 flash("The linked borrowing record is invalid or already returned.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            updated = db.execute(
-                "UPDATE transactions SET status='returned',return_date=? "
-                "WHERE id=? AND user_id=? AND status IN ('borrowed','overdue')",
-                (now.date().isoformat(), tx["id"], entry["user_id"]))
-            if updated.rowcount != 1:
+            late_fine = complete_return(db, tx, now.date().isoformat())
+            if late_fine is None:
                 db.rollback()
                 flash("This return has already been processed.", "error")
                 return redirect(url_for("librarian_dashboard"))
-            db.execute(
-                "UPDATE books SET available_copies=MIN(available_copies+1,total_copies) "
-                "WHERE id=?", (tx["book_id"],))
-            allocate_reservations(db, tx["book_id"])
             message = f"Return served — “{tx['title']}” is back."
-            late_fine = fine_for(tx["due_date"], now.date().isoformat())
             if late_fine:
                 message += (f" Late fine due: ₱{late_fine} "
                             "(see the Fines list to mark it paid).")
@@ -1389,6 +1629,8 @@ def serve_queue(entry_id):
             db.rollback()
             flash("Queue entry changed before it could be served.", "error")
             return redirect(url_for("librarian_dashboard"))
+        audit(db, f"queue.serve_{entry['action']}", f"queue#{entry_id}",
+              f"user #{entry['user_id']}: {message}")
         db.commit()
         flash(message, "success")
     except Exception:
@@ -1422,6 +1664,11 @@ def handle_reservation(res_id, decision):
                 "UPDATE reservations SET status='cancelled' "
                 "WHERE id=? AND status IN ('pending','ready')", (res_id,))
             allocate_reservations(db, res["book_id"])
+            notify(db, res["user_id"],
+                   f"Your reservation for “{res['title']}” was cancelled by library staff.",
+                   kind="warn", dedupe=f"res-cancelled-{res_id}")
+            audit(db, "reservation.cancel", f"reservation#{res_id}",
+                  f"“{res['title']}” for user #{res['user_id']}")
             db.commit()
             flash("Reservation cancelled.", "info")
             return redirect(url_for("librarian_dashboard"))
@@ -1435,7 +1682,7 @@ def handle_reservation(res_id, decision):
             allocate_reservations(db, res["book_id"])
             res = db.execute(
                 """SELECT r.*,b.title FROM reservations r JOIN books b ON b.id=r.book_id
-                   WHERE r.id=?""", (res_id,)).fetchone()  # REFINED: keep b.title
+                   WHERE r.id=?""", (res_id,)).fetchone()
         if res["status"] != "ready":
             db.rollback()
             flash("No copy is available yet. The reservation remains pending.", "error")
@@ -1461,6 +1708,8 @@ def handle_reservation(res_id, decision):
             (res["book_id"], res["user_id"], now.date().isoformat(), due))
         db.execute("UPDATE reservations SET status='fulfilled' "
                    "WHERE id=? AND status='ready'", (res_id,))
+        audit(db, "reservation.fulfill", f"reservation#{res_id}",
+              f"“{res['title']}” issued to user #{res['user_id']}, due {due}")
         db.commit()
         flash(f"Reservation fulfilled — {res['title']} issued (due {due}).",
               "success")
@@ -1477,22 +1726,310 @@ def mark_fine_paid(tx_id):
     db = get_db()
     changed = db.execute(
         "UPDATE transactions SET fine_paid=1 "
-        "WHERE id=? AND fine_paid=0 AND return_date IS NOT NULL", (tx_id,))
-    db.commit()
+        "WHERE id=? AND fine_paid=0 AND fine_waived=0 AND return_date IS NOT NULL "
+        "AND fine_amount>0", (tx_id,))
     if changed.rowcount:
+        audit(db, "fine.paid", f"loan#{tx_id}")
         flash("Fine marked as paid.", "success")
     else:
-        flash("Nothing to mark (book not yet returned, or already paid).", "error")
+        flash("Nothing to mark (book not yet returned, or already settled).", "error")
+    db.commit()
     return redirect(url_for("librarian_dashboard"))
+
+
+@app.post("/admin/loans/<int:tx_id>/waive-fine")
+@role_required("admin")
+def waive_fine(tx_id):
+    """Admin only: cancel a returned loan's unpaid fine."""
+    db = get_db()
+    row = db.execute(
+        "SELECT user_id, fine_amount FROM transactions WHERE id=? AND fine_paid=0 "
+        "AND fine_waived=0 AND return_date IS NOT NULL AND fine_amount>0",
+        (tx_id,)).fetchone()
+    if row is None:
+        flash("Nothing to waive (book not yet returned, or already settled).", "error")
+    else:
+        db.execute("UPDATE transactions SET fine_waived=1 WHERE id=?", (tx_id,))
+        notify(db, row["user_id"],
+               f"A fine of ₱{row['fine_amount']} was waived by the library.",
+               kind="success", dedupe=f"fine-waived-{tx_id}")
+        audit(db, "fine.waive", f"loan#{tx_id}", f"₱{row['fine_amount']} waived")
+        flash("Fine waived.", "success")
+    db.commit()
+    return redirect(url_for("librarian_dashboard"))
+
+
+# --------------------------------------------------------------------------
+# Desk: walk-in issue and return
+# --------------------------------------------------------------------------
+@app.route("/librarian/desk")
+@role_required("librarian", "admin")
+def librarian_desk():
+    db = get_db()
+    run_maintenance(db)
+    q = request.args.get("loan_q", "").strip()[:100]
+    sql = """SELECT t.*, b.title, u.full_name, u.student_id, u.username
+             FROM transactions t JOIN books b ON b.id=t.book_id
+             JOIN users u ON u.id=t.user_id
+             WHERE t.status IN ('borrowed','overdue')"""
+    params = []
+    if q:
+        sql += (" AND (u.full_name LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\' "
+                "OR u.student_id LIKE ? ESCAPE '\\' OR b.title LIKE ? ESCAPE '\\')")
+        like = like_pattern(q)
+        params = [like, like, like, like]
+    sql += " ORDER BY t.due_date, t.id LIMIT 50"
+    loans = [{**dict(r), "fine": loan_fine(r)}
+             for r in db.execute(sql, params).fetchall()]
+    book_list = db.execute(
+        "SELECT id, title, author, available_copies FROM books ORDER BY title"
+    ).fetchall()
+    return render_template("desk.html", loans=loans, book_list=book_list, q=q)
+
+
+@app.post("/librarian/desk/issue")
+@role_required("librarian", "admin")
+def desk_issue():
+    """Issue a book directly to a student standing at the desk."""
+    ident = request.form.get("student", "").strip()[:60]
+    book_id = request.form.get("book_id", type=int)
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        refresh_reservations(db)
+        student = None
+        if ident:
+            student = db.execute(
+                "SELECT id, username, full_name FROM users WHERE role='student' "
+                "AND (lower(username)=lower(?) OR student_id=?)",
+                (ident, ident)).fetchone()
+        book = (db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+                if book_id else None)
+        problem = None
+        first = None
+        if student is None:
+            problem = "No student account matches that username or student ID."
+        elif book is None:
+            problem = "Choose a book."
+        else:
+            ready = db.execute(
+                "SELECT 1 FROM reservations WHERE user_id=? AND book_id=? "
+                "AND status='ready'", (student["id"], book["id"])).fetchone()
+            if ready:
+                problem = ("This student has a reservation ready for this book. "
+                           "Issue it from the Reservations list on the Service Desk.")
+            elif active_loan_exists(db, student["id"], book["id"]):
+                problem = "This student already has this book on loan."
+            else:
+                problem = borrow_block_reason(db, student["id"])
+            if not problem:
+                first = db.execute(
+                    """SELECT id, user_id FROM queue_entries WHERE status='waiting'
+                       AND action='borrow' AND book_id=?
+                       ORDER BY created_at,id LIMIT 1""", (book["id"],)).fetchone()
+                pending = next_pending_reservation(db, book["id"])
+                if first and first["user_id"] != student["id"]:
+                    problem = ("Other students are waiting in this book's borrow "
+                               "queue. Serve them first (or remove their entries).")
+                elif pending and pending["user_id"] != student["id"]:
+                    problem = ("A pending reservation has priority for this book. "
+                               "Process it first.")
+        if problem:
+            db.rollback()
+            flash(problem, "error")
+            return redirect(url_for("librarian_desk"))
+        updated = db.execute(
+            "UPDATE books SET available_copies=available_copies-1 "
+            "WHERE id=? AND available_copies>0", (book["id"],))
+        if updated.rowcount != 1:
+            db.rollback()
+            flash("No copy of this book is available right now.", "error")
+            return redirect(url_for("librarian_desk"))
+        now = datetime.now()
+        due = (now + timedelta(days=LOAN_DAYS)).date().isoformat()
+        db.execute(
+            "INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) "
+            "VALUES (?,?,?,?,'borrowed')",
+            (book["id"], student["id"], now.date().isoformat(), due))
+        # The student's own waiting entry / pending reservation is now satisfied.
+        db.execute(
+            "UPDATE queue_entries SET status='done',served_at=?,served_by=? "
+            "WHERE user_id=? AND book_id=? AND action='borrow' AND status='waiting'",
+            (now_iso(), session["user_id"], student["id"], book["id"]))
+        db.execute(
+            "UPDATE reservations SET status='fulfilled' "
+            "WHERE user_id=? AND book_id=? AND status='pending'",
+            (student["id"], book["id"]))
+        notify(db, student["id"],
+               f"“{book['title']}” was issued to you. Due on {due}.",
+               kind="success")
+        audit(db, "loan.issue", f"user:{student['username']}",
+              f"“{book['title']}” issued at the desk, due {due}")
+        db.commit()
+        flash(f"Issued “{book['title']}” to {student['full_name']} (due {due}).",
+              "success")
+    except Exception:
+        db.rollback()
+        raise
+    return redirect(url_for("librarian_desk"))
+
+
+@app.post("/librarian/loans/<int:tx_id>/return")
+@role_required("librarian", "admin")
+def desk_return(tx_id):
+    """Check a book back in without the student having to join the queue."""
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        refresh_reservations(db)
+        tx = db.execute(
+            """SELECT t.*, b.title, u.full_name, u.username FROM transactions t
+               JOIN books b ON b.id=t.book_id JOIN users u ON u.id=t.user_id
+               WHERE t.id=? AND t.status IN ('borrowed','overdue')""",
+            (tx_id,)).fetchone()
+        if tx is None:
+            db.rollback()
+            flash("That loan is not active (already returned?).", "error")
+            return redirect(url_for("librarian_desk"))
+        late_fine = complete_return(db, tx, today_iso())
+        if late_fine is None:
+            db.rollback()
+            flash("This return has already been processed.", "error")
+            return redirect(url_for("librarian_desk"))
+        # Close any return-queue request for the same loan.
+        db.execute(
+            "UPDATE queue_entries SET status='done',served_at=?,served_by=? "
+            "WHERE transaction_id=? AND action='return' AND status='waiting'",
+            (now_iso(), session["user_id"], tx_id))
+        message = f"Returned “{tx['title']}” from {tx['full_name']}."
+        if late_fine:
+            message += f" Late fine due: ₱{late_fine} (see the Fines list)."
+        audit(db, "loan.return", f"user:{tx['username']}",
+              f"“{tx['title']}” returned at the desk, fine ₱{late_fine}")
+        db.commit()
+        flash(message, "success")
+    except Exception:
+        db.rollback()
+        raise
+    return redirect(url_for("librarian_desk"))
+
+
+# --------------------------------------------------------------------------
+# Reports and CSV export
+# --------------------------------------------------------------------------
+def _csv_cell(value):
+    """Stringify a value and defuse spreadsheet formula injection."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def csv_response(name, header, rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([_csv_cell(c) for c in row])
+    return Response(
+        "\ufeff" + buf.getvalue(), mimetype="text/csv",
+        headers={"Content-Disposition":
+                 f"attachment; filename={name}-{today_iso()}.csv"})
+
+
+@app.route("/reports")
+@role_required("librarian", "admin")
+def reports():
+    db = get_db()
+    run_maintenance(db)
+    monthly = db.execute(
+        "SELECT substr(borrow_date,1,7) AS month, COUNT(*) AS loans "
+        "FROM transactions GROUP BY substr(borrow_date,1,7) "
+        "ORDER BY month DESC LIMIT 12").fetchall()
+    top_books = db.execute(
+        """SELECT b.title, b.author, COUNT(*) AS loans FROM transactions t
+           JOIN books b ON b.id=t.book_id GROUP BY b.id, b.title, b.author
+           ORDER BY loans DESC, b.title LIMIT 10""").fetchall()
+    overdue = [{**dict(r), "fine": fine_for(r["due_date"])} for r in db.execute(
+        """SELECT t.id, t.due_date, b.title, u.full_name, u.student_id
+           FROM transactions t JOIN books b ON b.id=t.book_id
+           JOIN users u ON u.id=t.user_id
+           WHERE t.return_date IS NULL AND t.due_date < ?
+           ORDER BY t.due_date""", (today_iso(),)).fetchall()]
+    collected = db.execute(
+        "SELECT COALESCE(SUM(fine_amount),0) AS c FROM transactions "
+        "WHERE fine_paid=1 AND fine_waived=0 AND return_date IS NOT NULL"
+    ).fetchone()["c"]
+    waived = db.execute(
+        "SELECT COALESCE(SUM(fine_amount),0) AS c FROM transactions "
+        "WHERE fine_waived=1").fetchone()["c"]
+    outstanding = sum(loan_fine(r) for r in db.execute(
+        "SELECT due_date, return_date, fine_amount, fine_waived FROM transactions "
+        "WHERE " + _UNPAID_CONDITION, (today_iso(),)).fetchall())
+    return render_template("reports.html", monthly=monthly, top_books=top_books,
+                           overdue=overdue, collected=collected, waived=waived,
+                           outstanding=outstanding)
+
+
+@app.route("/reports/export/<kind>")
+@role_required("librarian", "admin")
+def reports_export(kind):
+    db = get_db()
+    if kind == "loans":
+        rows = db.execute(
+            """SELECT t.*, b.title, u.username, u.full_name, u.student_id
+               FROM transactions t JOIN books b ON b.id=t.book_id
+               JOIN users u ON u.id=t.user_id ORDER BY t.id""").fetchall()
+        return csv_response("loans", [
+            "Loan ID", "Username", "Full name", "Student ID", "Book", "Borrowed",
+            "Due", "Returned", "Status", "Renewals", "Fine (PHP)", "Fine paid",
+            "Fine waived"],
+            [(r["id"], r["username"], r["full_name"], r["student_id"], r["title"],
+              r["borrow_date"], r["due_date"], r["return_date"], r["status"],
+              r["renewals"], loan_fine(r), "yes" if r["fine_paid"] else "no",
+              "yes" if r["fine_waived"] else "no") for r in rows])
+    if kind == "overdue":
+        rows = db.execute(
+            """SELECT t.id, t.due_date, b.title, u.username, u.full_name, u.student_id
+               FROM transactions t JOIN books b ON b.id=t.book_id
+               JOIN users u ON u.id=t.user_id
+               WHERE t.return_date IS NULL AND t.due_date < ?
+               ORDER BY t.due_date""", (today_iso(),)).fetchall()
+        return csv_response("overdue", [
+            "Loan ID", "Username", "Full name", "Student ID", "Book", "Due",
+            "Days late", "Fine so far (PHP)"],
+            [(r["id"], r["username"], r["full_name"], r["student_id"], r["title"],
+              r["due_date"], fine_for(r["due_date"]) // FINE_PER_DAY,
+              fine_for(r["due_date"])) for r in rows])
+    if kind == "fines":
+        rows = db.execute(
+            """SELECT t.*, b.title, u.username, u.full_name
+               FROM transactions t JOIN books b ON b.id=t.book_id
+               JOIN users u ON u.id=t.user_id
+               WHERE t.fine_amount>0 OR (t.return_date IS NULL AND t.due_date < ?)
+               ORDER BY t.due_date""", (today_iso(),)).fetchall()
+        return csv_response("fines", [
+            "Loan ID", "Username", "Full name", "Book", "Due", "Returned",
+            "Fine (PHP)", "State"],
+            [(r["id"], r["username"], r["full_name"], r["title"], r["due_date"],
+              r["return_date"], loan_fine(r) if not r["fine_waived"] else r["fine_amount"],
+              "waived" if r["fine_waived"] else
+              ("paid" if r["fine_paid"] else "unpaid")) for r in rows])
+    if kind == "books":
+        rows = db.execute("SELECT * FROM books ORDER BY title").fetchall()
+        return csv_response("books", [
+            "ID", "Title", "Author", "ISBN", "Category", "Total copies",
+            "Available"],
+            [(r["id"], r["title"], r["author"], r["isbn"], r["category"],
+              r["total_copies"], r["available_copies"]) for r in rows])
+    abort(404)
 
 
 # --------------------------------------------------------------------------
 # Admin
 # --------------------------------------------------------------------------
 def read_book_form():
-    """REFINED: one shared parser/validator for add + edit (was duplicated).
+    """One shared parser/validator for add + edit.
 
-    Returns (values, error). Also enforces length limits that were missing.
+    Returns (values, error). Also enforces length limits.
     """
     values = {
         "title": request.form.get("title", "").strip(),
@@ -1530,12 +2067,16 @@ def admin_books():
                 "available_copies) VALUES (?,?,?,?,?,?)",
                 (form["isbn"], form["title"], form["author"], form["category"],
                  form["total_copies"], form["total_copies"]))
+            audit(db, "book.add", form["title"], f"{form['total_copies']} copies")
             db.commit()
             flash(f"“{form['title']}” added to the inventory.", "success")
             return redirect(url_for("admin_books"))
 
-    rows = db.execute("SELECT * FROM books ORDER BY title").fetchall()
-    return render_template("admin_books.html", books=rows, form=form)
+    total = db.execute("SELECT COUNT(*) AS c FROM books").fetchone()["c"]
+    pg = page_info(total)
+    rows = db.execute("SELECT * FROM books ORDER BY title LIMIT ? OFFSET ?",
+                      (pg["per_page"], pg["offset"])).fetchall()
+    return render_template("admin_books.html", books=rows, form=form, pg=pg)
 
 
 @app.route("/admin/books/<int:book_id>/edit", methods=["GET", "POST"])
@@ -1550,9 +2091,8 @@ def admin_book_edit(book_id):
     if request.method == "POST":
         form, error = read_book_form()
         try:
-            # REFINED: re-read stock inside a write transaction. The old code
-            # computed "unavailable" from a row read *before* the update, so a
-            # concurrent borrow could push available_copies out of sync.
+            # Re-read stock inside a write transaction so a concurrent borrow
+            # cannot push available_copies out of sync.
             db.execute("BEGIN IMMEDIATE")
             book = db.execute("SELECT * FROM books WHERE id=?",
                               (book_id,)).fetchone()
@@ -1574,6 +2114,7 @@ def admin_book_edit(book_id):
                      form["total_copies"], form["total_copies"] - unavailable,
                      book_id))
                 allocate_reservations(db, book_id)
+                audit(db, "book.edit", form["title"], f"book#{book_id}")
                 db.commit()
                 flash("Book updated.", "success")
                 return redirect(url_for("admin_books"))
@@ -1582,7 +2123,7 @@ def admin_book_edit(book_id):
             raise
 
     unavailable = book["total_copies"] - book["available_copies"]
-    # REFINED: on a validation error the form keeps what the admin typed.
+    # On a validation error the form keeps what the admin typed.
     return render_template("book_form.html", book=book, form=form,
                            unavailable=unavailable)
 
@@ -1592,7 +2133,9 @@ def admin_book_edit(book_id):
 def admin_book_delete(book_id):
     db = get_db()
     try:
-        db.execute("BEGIN IMMEDIATE")  # REFINED: check + delete atomically.
+        db.execute("BEGIN IMMEDIATE")  # check + delete atomically.
+        title_row = db.execute("SELECT title FROM books WHERE id=?",
+                               (book_id,)).fetchone()
         history = db.execute(
             "SELECT COUNT(*) AS c FROM transactions WHERE book_id=?", (book_id,)
         ).fetchone()["c"]
@@ -1610,6 +2153,9 @@ def admin_book_delete(book_id):
                   "requests and cannot be deleted. Edit it instead.", "error")
         else:
             deleted = db.execute("DELETE FROM books WHERE id=?", (book_id,))
+            if deleted.rowcount:
+                audit(db, "book.delete", title_row["title"] if title_row else None,
+                      f"book#{book_id}")
             db.commit()
             if deleted.rowcount:
                 flash("Book removed from the inventory.", "info")
@@ -1631,10 +2177,15 @@ def admin_users():
         if (role in ("student", "librarian", "admin")
                 and user_id is not None
                 and user_id != session["user_id"]):
+            target = db.execute("SELECT username, role FROM users WHERE id=?",
+                                (user_id,)).fetchone()
             changed = db.execute("UPDATE users SET role=? WHERE id=?",
                                  (role, user_id))
+            if changed.rowcount and target:
+                audit(db, "user.role_change", f"user:{target['username']}",
+                      f"{target['role']} -> {role}")
             db.commit()
-            # REFINED: don't report success if no such user exists.
+            # Don't report success if no such user exists.
             if changed.rowcount:
                 flash("User role updated.", "success")
             else:
@@ -1643,13 +2194,16 @@ def admin_users():
             flash("That role change is not allowed.", "error")
         return redirect(url_for("admin_users"))
 
+    total = db.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+    pg = page_info(total, per_page=25)
     rows = db.execute(
         """SELECT u.*,
                   (SELECT COUNT(*) FROM transactions t
                    WHERE t.user_id = u.id
                      AND t.status IN ('borrowed','overdue')) AS on_loan
-           FROM users u ORDER BY u.role, u.full_name""").fetchall()
-    return render_template("admin_users.html", users=rows)
+           FROM users u ORDER BY u.role, u.full_name LIMIT ? OFFSET ?""",
+        (pg["per_page"], pg["offset"])).fetchall()
+    return render_template("admin_users.html", users=rows, pg=pg)
 
 
 @app.post("/admin/users/<int:user_id>/reset-password")
@@ -1668,6 +2222,7 @@ def admin_user_reset_password(user_id):
     temp = secrets.token_urlsafe(9)
     db.execute("UPDATE users SET password_hash=?, must_change_password=1 WHERE id=?",
                (generate_password_hash(temp), user_id))
+    audit(db, "user.reset_password", f"user:{user['username']}")
     db.commit()
     flash(f"Temporary password for “{user['username']}”: {temp} — give it to them "
           "privately. They must change it at next sign-in.", "success")
@@ -1679,9 +2234,10 @@ def admin_user_reset_password(user_id):
 def admin_user_delete(user_id):
     """Permanently delete an account (admin only).
 
-    Blocked for your own account and for users who still have books on loan.
-    Copies held for the user's 'ready' reservations go back on the shelf, and
-    their reservations, queue entries and returned-loan history are removed.
+    Blocked for your own account, for users who still have books on loan and
+    for users with unpaid fines (mark them paid or waive them first). Copies
+    held for the user's 'ready' reservations go back on the shelf, and their
+    reservations, queue entries and returned-loan history are removed.
     """
     if user_id == session["user_id"]:
         flash("You cannot delete your own account.", "error")
@@ -1703,6 +2259,12 @@ def admin_user_delete(user_id):
             flash(f"“{user['username']}” still has {on_loan} book(s) on loan. "
                   "Process their return before deleting the account.", "error")
             return redirect(url_for("admin_users"))
+        owed = unpaid_fines(db, user_id)
+        if owed:
+            db.rollback()
+            flash(f"“{user['username']}” has ₱{owed} in unpaid fines. Mark them "
+                  "paid or waive them before deleting the account.", "error")
+            return redirect(url_for("admin_users"))
 
         # A 'ready' reservation holds a copy off the shelf: give it back.
         held_books = set()
@@ -1720,12 +2282,34 @@ def admin_user_delete(user_id):
         db.execute("DELETE FROM users WHERE id=?", (user_id,))  # cascades holds/queue
         for book_id in held_books:
             allocate_reservations(db, book_id)
+        audit(db, "user.delete", f"user:{user['username']}")
         db.commit()
         flash(f"Account “{user['username']}” was deleted.", "info")
     except Exception:
         db.rollback()
         raise
     return redirect(url_for("admin_users"))
+
+
+@app.route("/admin/audit")
+@role_required("admin")
+def admin_audit():
+    db = get_db()
+    q = request.args.get("q", "").strip()[:100]
+    where = ""
+    params = []
+    if q:
+        where = (" WHERE action LIKE ? ESCAPE '\\' OR actor_name LIKE ? ESCAPE '\\' "
+                 "OR target LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\'")
+        like = like_pattern(q)
+        params = [like, like, like, like]
+    total = db.execute("SELECT COUNT(*) AS c FROM audit_log" + where,
+                       params).fetchone()["c"]
+    pg = page_info(total, per_page=30)
+    rows = db.execute(
+        "SELECT * FROM audit_log" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        params + [pg["per_page"], pg["offset"]]).fetchall()
+    return render_template("admin_audit.html", rows=rows, q=q, pg=pg)
 
 
 # --------------------------------------------------------------------------
@@ -1749,7 +2333,6 @@ def not_found(_e):
                            message="The page or record you requested was not found."), 404
 
 
-# REFINED: friendly pages for 405 / 500 instead of Flask's bare defaults.
 @app.errorhandler(405)
 def method_not_allowed(_e):
     return render_template("error.html", code=405,
@@ -1771,6 +2354,18 @@ def server_error(_e):
 # only for state. Square-ish corners, hairline rules, no emoji, no dark panels.
 # --------------------------------------------------------------------------
 TEMPLATES = {
+    "_pager.html": """
+{% macro pager(endpoint, pg, args={}) %}
+{% if pg.pages > 1 %}
+<div class="pager" role="navigation" aria-label="Pages">
+  {% if pg.page > 1 %}<a class="btn small ghost" href="{{ url_for(endpoint, page=pg.page - 1, **args) }}">Previous</a>{% endif %}
+  <span class="muted">Page {{ pg.page }} of {{ pg.pages }} · {{ pg.total }} total</span>
+  {% if pg.page < pg.pages %}<a class="btn small ghost" href="{{ url_for(endpoint, page=pg.page + 1, **args) }}">Next</a>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+""",
+
     "base.html": """
 <!doctype html>
 <html lang="en">
@@ -1819,6 +2414,8 @@ TEMPLATES = {
         border-bottom:3px solid transparent;margin-bottom:-1px}
   nav a:hover{color:var(--ink);text-decoration:none;border-bottom-color:var(--line-strong)}
   nav a.active{color:var(--brand);border-bottom-color:var(--brand)}
+  .badge{display:inline-block;min-width:18px;padding:0 6px;margin-left:6px;border-radius:9px;background:var(--err);
+         color:#fff;font-size:12px;font-weight:700;line-height:18px;text-align:center}
   .user-box{display:flex;align-items:center;gap:12px;margin-left:auto;padding:8px 0}
   .user-meta{line-height:1.2;text-align:right}
   .user-meta b{display:block;font-size:14px}
@@ -1842,6 +2439,7 @@ TEMPLATES = {
   .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
   .row form{margin:0}
   .muted{color:var(--muted);font-size:13.5px}
+  .pager{display:flex;gap:14px;align-items:center;justify-content:center;margin-top:18px;flex-wrap:wrap}
 
   /* ---------- tables ---------- */
   table{width:100%;border-collapse:collapse;font-size:14.5px}
@@ -1890,6 +2488,13 @@ TEMPLATES = {
   .flash .success{background:var(--ok-soft);color:#1f5a41;border-color:#cfe6da;border-left-color:var(--ok)}
   .flash .error{background:var(--err-soft);color:#8a2f2b;border-color:#f0d3d1;border-left-color:var(--err)}
   .flash .info{background:var(--brand-soft);color:#1f4d7a;border-color:var(--brand-line);border-left-color:var(--brand)}
+
+  .notif{display:flex;gap:12px;justify-content:space-between;align-items:flex-start;padding:12px 16px;
+         border:1px solid var(--line);border-left:4px solid var(--brand);border-radius:var(--radius);margin-bottom:10px}
+  .notif.success{border-left-color:var(--ok)}.notif.warn{border-left-color:var(--warn)}
+  .notif.error{border-left-color:var(--err)}
+  .notif.is-new{background:var(--brand-soft)}
+  .notif .when{font-size:13px;color:var(--muted)}
 
   /* ---------- status labels ---------- */
   .tag{font-size:12.5px;font-weight:600;padding:2px 9px;border-radius:3px;background:var(--paper);
@@ -2047,11 +2652,15 @@ TEMPLATES = {
       {% endif %}
       {% if session.get('role') in ('librarian','admin') %}
         <a href="{{ url_for('librarian_dashboard') }}" class="{{ 'active' if ep == 'librarian_dashboard' }}">Service Desk</a>
+        <a href="{{ url_for('librarian_desk') }}" class="{{ 'active' if ep == 'librarian_desk' }}">Issue &amp; Return</a>
+        <a href="{{ url_for('reports') }}" class="{{ 'active' if ep == 'reports' }}">Reports</a>
       {% endif %}
       {% if session.get('role') == 'admin' %}
         <a href="{{ url_for('admin_books') }}" class="{{ 'active' if ep in ('admin_books','admin_book_edit') }}">Manage Books</a>
         <a href="{{ url_for('admin_users') }}" class="{{ 'active' if ep == 'admin_users' }}">Users</a>
+        <a href="{{ url_for('admin_audit') }}" class="{{ 'active' if ep == 'admin_audit' }}">Audit Log</a>
       {% endif %}
+      <a href="{{ url_for('notifications') }}" class="{{ 'active' if ep == 'notifications' }}">Notifications{% if unread_count %}<span class="badge" aria-label="{{ unread_count }} unread">{{ unread_count }}</span>{% endif %}</a>
     {% else %}
       <a href="{{ url_for('login') }}" class="{{ 'active' if ep == 'login' }}">Sign in</a>
       <a href="{{ url_for('register') }}" class="{{ 'active' if ep == 'register' }}">Register</a>
@@ -2234,8 +2843,33 @@ TEMPLATES = {
 {% endblock %}
 """,
 
+    "notifications.html": """
+{% extends "base.html" %}
+{% block title %}Notifications · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Notifications</h1>
+  <p>Reservation updates, due dates and fines. Items are marked as read when you open this page.</p>
+</div>
+{% for n in items %}
+<div class="notif {{ n.kind }} {{ 'is-new' if n.is_new }}">
+  <div>
+    {{ n.message }}
+    {% if n.link %}<div><a href="{{ n.link }}">Open My Queue</a></div>{% endif %}
+  </div>
+  <div class="when">{% if n.is_new %}<span class="tag pending">New</span> {% endif %}{{ n.created_at.replace('T', ' ') }}</div>
+</div>
+{% else %}
+<div class="card"><div class="empty" style="text-align:center;padding:24px;color:var(--muted)">
+  <b style="display:block;color:var(--ink);font-family:var(--serif);font-size:16px">You are all caught up</b>
+  New notices will appear here.</div></div>
+{% endfor %}
+{% endblock %}
+""",
+
     "books.html": """
 {% extends "base.html" %}
+{% from "_pager.html" import pager %}
 {% block title %}Catalogue · Library Queue System{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -2250,7 +2884,7 @@ TEMPLATES = {
     {% if q %}<a class="btn ghost" href="{{ url_for('books') }}">Clear</a>{% endif %}
   </form>
   <p class="muted" style="margin:14px 0 4px">
-    {% if q %}{{ books|length }} result(s) for “{{ q }}”.{% else %}{{ books|length }} title(s) in the catalogue.{% endif %}
+    {% if q %}{{ pg.total }} result(s) for “{{ q }}”.{% else %}{{ pg.total }} title(s) in the catalogue.{% endif %}
   </p>
   <div class="table-wrap">
   <table>
@@ -2276,6 +2910,7 @@ TEMPLATES = {
     </tbody>
   </table>
   </div>
+  {{ pager('books', pg, {'q': q} if q else {}) }}
 </div>
 {% endblock %}
 """,
@@ -2396,10 +3031,10 @@ TEMPLATES = {
 
 <div class="card">
   <div class="card-head"><div><h2>Reservations</h2>
-    <p>Collect a book marked “ready” from the desk before its deadline.</p></div></div>
+    <p>Collect a book marked “ready” from the desk before its deadline. You can cancel a reservation you no longer need.</p></div></div>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>Book</th><th>Placed</th><th>Status</th></tr></thead>
+    <thead><tr><th>Book</th><th>Placed</th><th>Status</th><th></th></tr></thead>
     <tbody>
       {% for r in reservations %}
       <tr>
@@ -2407,9 +3042,18 @@ TEMPLATES = {
         <td data-label="Placed" class="muted">{{ r.created_at.replace('T', ' ') }}</td>
         <td data-label="Status"><span class="tag {{ r.status }}">{{ r.status }}</span>
             {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
+        <td data-label="">
+          {% if r.status in ('pending', 'ready') %}
+          <form method="post" action="{{ url_for('reservation_cancel', res_id=r.id) }}"
+                data-confirm="Cancel this reservation?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small danger">Cancel reservation</button>
+          </form>
+          {% endif %}
+        </td>
       </tr>
       {% else %}
-      <tr><td colspan="3" class="empty"><b>No reservations</b>Reservations you place will appear here.</td></tr>
+      <tr><td colspan="4" class="empty"><b>No reservations</b>Reservations you place will appear here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -2428,8 +3072,10 @@ TEMPLATES = {
         <td data-label="Book">{{ t.title }}</td>
         <td data-label="Borrowed" class="muted">{{ t.borrow_date }}</td>
         <td data-label="Due" class="muted">{{ t.due_date }}{% if t.renewals %}<span class="muted">renewed {{ t.renewals }}×</span>{% endif %}</td>
-        <td data-label="Fine">{% set f = fine_for(t.due_date, t.return_date) %}
-          {% if f %}₱{{ f }}{% if t.fine_paid %} <span class="muted">paid</span>{% endif %}{% else %}—{% endif %}</td>
+        <td data-label="Fine">
+          {% if t.fine_waived %}<span class="muted">₱{{ t.fine_amount }} waived</span>
+          {% else %}{% set f = loan_fine(t) %}
+          {% if f %}₱{{ f }}{% if t.fine_paid %} <span class="muted">paid</span>{% endif %}{% else %}—{% endif %}{% endif %}</td>
         <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
         <td data-label="">
           {% if t.status in ('borrowed', 'overdue') %}
@@ -2469,7 +3115,7 @@ TEMPLATES = {
 {% block content %}
 <div class="page-head">
   <h1>Service desk</h1>
-  <p>Live view of the queue, reservations and loans. This page refreshes every {{ refresh_seconds }} seconds.</p>
+  <p>Live view of the queue, reservations and loans. This page refreshes every {{ refresh_seconds }} seconds. To issue or return a book for a walk-in student, use <a href="{{ url_for('librarian_desk') }}">Issue &amp; Return</a>.</p>
 </div>
 
 <div class="grid" style="margin-bottom:24px">
@@ -2563,7 +3209,7 @@ TEMPLATES = {
 
 <div class="card">
   <div class="card-head"><div><h2>Fines</h2>
-    <p>₱{{ fine_per_day }} per day overdue. Collect payment, then mark it paid once the book is returned.</p></div></div>
+    <p>₱{{ fine_per_day }} per day overdue. Collect payment, then mark it paid once the book is returned. Fines are fixed when the book is returned. Only an admin can waive a fine.</p></div></div>
   <div class="table-wrap">
   <table>
     <thead><tr><th>Student</th><th>Book</th><th>Due</th><th>Fine</th><th></th></tr></thead>
@@ -2577,11 +3223,20 @@ TEMPLATES = {
           <span class="muted">{{ 'still on loan, growing' if not f.return_date else 'returned ' ~ f.return_date }}</span></td>
         <td data-label="">
           {% if f.return_date %}
-          <form method="post" action="{{ url_for('mark_fine_paid', tx_id=f.id) }}"
-                data-confirm="Mark this ₱{{ f.fine }} fine as paid?">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-            <button class="btn small ok">Mark paid</button>
-          </form>
+          <div class="row">
+            <form method="post" action="{{ url_for('mark_fine_paid', tx_id=f.id) }}"
+                  data-confirm="Mark this ₱{{ f.fine }} fine as paid?">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok">Mark paid</button>
+            </form>
+            {% if session.get('role') == 'admin' %}
+            <form method="post" action="{{ url_for('waive_fine', tx_id=f.id) }}"
+                  data-confirm="Waive this ₱{{ f.fine }} fine? The student will no longer owe it.">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ghost">Waive</button>
+            </form>
+            {% endif %}
+          </div>
           {% else %}<span class="muted">Return first</span>{% endif %}
         </td>
       </tr>
@@ -2618,8 +3273,158 @@ TEMPLATES = {
 {% endblock %}
 """,
 
+    "desk.html": """
+{% extends "base.html" %}
+{% block title %}Issue &amp; Return · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Issue &amp; return</h1>
+  <p>Check a book out to a student at the desk, or check a returned book back in, without the student joining the queue. This page does not auto-refresh, so what you type is kept.</p>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Issue a book</h2>
+    <p>Enter the student’s username or student ID. The usual limits (loan limit, unpaid fines, reservations and queue order) still apply.</p></div></div>
+  <form method="post" action="{{ url_for('desk_issue') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <div class="form-grid">
+      <div><label for="student">Student username or ID *</label>
+        <input id="student" name="student" maxlength="60" autocomplete="off" required></div>
+      <div><label for="book_id">Book *</label>
+        <select id="book_id" name="book_id" required>
+          <option value="">Choose a book…</option>
+          {% for b in book_list %}
+          <option value="{{ b.id }}" {{ 'disabled' if b.available_copies < 1 }}>{{ b.title }} — {{ b.author }} ({{ b.available_copies }} available)</option>
+          {% endfor %}
+        </select></div>
+      <div><button class="btn block">Issue book</button></div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Active loans</h2>
+    <p>Search by student name, username, student ID or book title, then check the book in.</p></div></div>
+  <form class="search" method="get" role="search">
+    <input name="loan_q" value="{{ q or '' }}" maxlength="100" aria-label="Search active loans"
+           placeholder="Student or book">
+    <button class="btn">Search</button>
+    {% if q %}<a class="btn ghost" href="{{ url_for('librarian_desk') }}">Clear</a>{% endif %}
+  </form>
+  <p class="muted" style="margin:14px 0 4px">Showing up to 50 loans, earliest due date first.</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Due</th><th>Fine now</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for t in loans %}
+      <tr>
+        <td data-label="Student">{{ t.full_name }}<span class="muted">{{ t.username }}{% if t.student_id %} · {{ t.student_id }}{% endif %}</span></td>
+        <td data-label="Book">{{ t.title }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}</td>
+        <td data-label="Fine now">{% if t.fine %}₱{{ t.fine }}{% else %}—{% endif %}</td>
+        <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+        <td data-label="">
+          <form method="post" action="{{ url_for('desk_return', tx_id=t.id) }}"
+                data-confirm="Check in “{{ t.title }}” from {{ t.full_name }}?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small ok">Return</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty"><b>No active loans</b>Nothing matches, or no books are on loan.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}
+""",
+
+    "reports.html": """
+{% extends "base.html" %}
+{% block title %}Reports · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Reports</h1>
+  <p>Borrowing activity, overdue books and fines. Use the CSV buttons to open the data in a spreadsheet.</p>
+</div>
+
+<div class="grid" style="margin-bottom:24px">
+  <div class="stat green"><b>₱{{ collected }}</b><span class="lbl">Fines collected</span></div>
+  <div class="stat red"><b>₱{{ outstanding }}</b><span class="lbl">Fines outstanding</span></div>
+  <div class="stat plum"><b>₱{{ waived }}</b><span class="lbl">Fines waived</span></div>
+  <div class="stat {{ 'red' if overdue else 'green' }}"><b>{{ overdue|length }}</b><span class="lbl">Books overdue now</span></div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Export data</h2><p>Downloads a CSV file.</p></div></div>
+  <div class="row actions">
+    <a class="btn ghost" href="{{ url_for('reports_export', kind='loans') }}">All loans</a>
+    <a class="btn ghost" href="{{ url_for('reports_export', kind='overdue') }}">Overdue books</a>
+    <a class="btn ghost" href="{{ url_for('reports_export', kind='fines') }}">Fines</a>
+    <a class="btn ghost" href="{{ url_for('reports_export', kind='books') }}">Book inventory</a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Loans per month</h2><p>The last 12 months with activity.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Month</th><th>Loans</th></tr></thead>
+    <tbody>
+      {% for m in monthly %}
+      <tr><td data-label="Month">{{ m.month }}</td><td data-label="Loans">{{ m.loans }}</td></tr>
+      {% else %}
+      <tr><td colspan="2" class="empty"><b>No loans yet</b>Monthly totals will appear here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Most borrowed titles</h2><p>Top 10 of all time.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Title</th><th>Author</th><th>Loans</th></tr></thead>
+    <tbody>
+      {% for b in top_books %}
+      <tr><td data-label="Title">{{ b.title }}</td><td data-label="Author" class="muted">{{ b.author }}</td><td data-label="Loans">{{ b.loans }}</td></tr>
+      {% else %}
+      <tr><td colspan="3" class="empty"><b>No loans yet</b>Popular titles will appear here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Overdue books</h2><p>Not yet returned and past the due date.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Due</th><th>Fine so far</th></tr></thead>
+    <tbody>
+      {% for o in overdue %}
+      <tr>
+        <td data-label="Student">{{ o.full_name }}<span class="muted">{{ o.student_id or 'No student ID' }}</span></td>
+        <td data-label="Book">{{ o.title }}</td>
+        <td data-label="Due" class="muted">{{ o.due_date }}</td>
+        <td data-label="Fine so far">₱{{ o.fine }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="empty"><b>Nothing is overdue</b>All borrowed books are within their loan period.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}
+""",
+
     "admin_books.html": """
 {% extends "base.html" %}
+{% from "_pager.html" import pager %}
 {% block title %}Manage books · Library Queue System{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -2644,7 +3449,7 @@ TEMPLATES = {
 </div>
 
 <div class="card">
-  <div class="card-head"><div><h2>Inventory</h2><p>{{ books|length }} title(s) in the library.</p></div></div>
+  <div class="card-head"><div><h2>Inventory</h2><p>{{ pg.total }} title(s) in the library.</p></div></div>
   <div class="table-wrap">
   <table>
     <thead><tr><th>Title</th><th>Category</th><th>ISBN</th><th>Available</th><th></th></tr></thead>
@@ -2672,6 +3477,7 @@ TEMPLATES = {
     </tbody>
   </table>
   </div>
+  {{ pager('admin_books', pg) }}
 </div>
 {% endblock %}
 """,
@@ -2707,11 +3513,12 @@ TEMPLATES = {
 
     "admin_users.html": """
 {% extends "base.html" %}
+{% from "_pager.html" import pager %}
 {% block title %}Users · Library Queue System{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Users</h1>
-  <p>Set the role for each account, reset a forgotten password or delete accounts. You cannot change or delete your own account here. Students register themselves; promote a user to librarian or admin here.</p>
+  <p>Set the role for each account, reset a forgotten password or delete accounts. You cannot change or delete your own account here. Students register themselves; promote a user to librarian or admin here. Accounts with books on loan or unpaid fines cannot be deleted.</p>
 </div>
 <div class="card">
   <div class="table-wrap">
@@ -2758,6 +3565,46 @@ TEMPLATES = {
     </tbody>
   </table>
   </div>
+  {{ pager('admin_users', pg) }}
+</div>
+{% endblock %}
+""",
+
+    "admin_audit.html": """
+{% extends "base.html" %}
+{% from "_pager.html" import pager %}
+{% block title %}Audit log · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Audit log</h1>
+  <p>A record of staff and administrator actions: who did what, and when. Entries cannot be edited from the app.</p>
+</div>
+<div class="card">
+  <form class="search" method="get" role="search">
+    <input name="q" value="{{ q or '' }}" maxlength="100" aria-label="Search the audit log"
+           placeholder="Action, person, target or details">
+    <button class="btn">Search</button>
+    {% if q %}<a class="btn ghost" href="{{ url_for('admin_audit') }}">Clear</a>{% endif %}
+  </form>
+  <div class="table-wrap" style="margin-top:14px">
+  <table>
+    <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Details</th></tr></thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <td data-label="When" class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td data-label="Who">{{ r.actor_name or '—' }}</td>
+        <td data-label="Action"><span class="tag">{{ r.action }}</span></td>
+        <td data-label="Target">{{ r.target or '—' }}</td>
+        <td data-label="Details" class="muted">{{ r.details or '—' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty"><b>No entries</b>Actions will be recorded here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ pager('admin_audit', pg, {'q': q} if q else {}) }}
 </div>
 {% endblock %}
 """,
@@ -2784,7 +3631,5 @@ app.jinja_loader = DictLoader(TEMPLATES)
 # --------------------------------------------------------------------------
 init_db()
 
-if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes"))
 if __name__ == "__main__":
     app.run(debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes"))

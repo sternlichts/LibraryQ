@@ -1,7 +1,7 @@
 """
 Library Queue Monitoring and Book Reservation System
 ----------------------------------------------------
-A single-file Flask + SQLite web application.
+A single-file Flask + Neon PostgreSQL web application.
 
 Features
   * Student / Librarian / Admin accounts (hashed passwords)
@@ -23,18 +23,14 @@ Features
     changed on first login
 
 Run:
-    pip install flask
+    pip install -r requirements.txt
+    export DATABASE_URL="<Neon PostgreSQL connection string>"
     export SECRET_KEY="<long random string>"
+    export ADMIN_PASSWORD="<strong initial admin password>"
     python app.py
     open http://127.0.0.1:5000
 
-Administrator login (created automatically on first start):
-    Username: LibAdmin
-    Password: Admin_2O26*   (you will be forced to change it at first login)
-Override with ADMIN_USERNAME / ADMIN_PASSWORD environment variables if wanted
-(an ADMIN_PASSWORD you set yourself is not forced to change).
-There are no other built-in accounts. Students register themselves; the admin
-promotes librarians from the Users page.
+The initial administrator is created from ADMIN_USERNAME and ADMIN_PASSWORD environment variables. Students register themselves; the admin promotes librarians from the Users page.
 """
 
 import functools
@@ -42,11 +38,12 @@ import hmac
 import os
 import re
 import secrets
-import shutil
-import sqlite3
 import string
 import time
 import warnings
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
@@ -58,16 +55,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ORIGINAL_DB = os.path.join(BASE_DIR, "library.db")
 ON_VERCEL = bool(os.environ.get("VERCEL"))
-
-if ON_VERCEL:
-    DATABASE = "/tmp/library.db"
-    if not os.path.exists(DATABASE) and os.path.exists(ORIGINAL_DB):
-        shutil.copy2(ORIGINAL_DB, DATABASE)
-else:
-    DATABASE = ORIGINAL_DB
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("NEON_DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is missing. Add your Neon PostgreSQL connection string "
+        "to the Vercel project's Environment Variables."
+    )
 
 LOAN_DAYS = 14           # borrowing period
 AVG_SERVICE_MINUTES = 2  # used for wait-time estimates
@@ -100,12 +94,12 @@ _LEGACY_DEMO_ACCOUNTS = (
 # (anyone could forge an admin session with it).
 _secret_key = os.environ.get("SECRET_KEY")
 if not _secret_key:
-    if ON_VERCEL or os.environ.get("COOKIE_SECURE") == "1":
-        warnings.warn("SECRET_KEY is not set; using a random per-process key. "
-                      "Sessions will not survive restarts or span instances.")
-        _secret_key = secrets.token_hex(32)
-    else:
-        _secret_key = "development-only-change-this-key"
+    if ON_VERCEL:
+        raise RuntimeError(
+            "SECRET_KEY is missing. Add a long random SECRET_KEY in Vercel "
+            "Environment Variables."
+        )
+    _secret_key = secrets.token_hex(32)
 
 app = Flask(__name__)
 app.config.update(
@@ -152,15 +146,99 @@ def password_problem(password):
 # --------------------------------------------------------------------------
 # Database helpers
 # --------------------------------------------------------------------------
+class PgCursorWrapper:
+    """Cursor compatibility for the sqlite-style API used by this application."""
+
+    def __init__(self, cursor, lastrowid=None):
+        self._cursor = cursor
+        self._lastrowid = lastrowid
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self):
+        return self._lastrowid
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+
+class PgConnWrapper:
+    """Translate SQLite-style placeholders and transaction calls for PostgreSQL."""
+
+    def __init__(self, dsn):
+        self._conn = psycopg2.connect(
+            dsn,
+            cursor_factory=RealDictCursor,
+            connect_timeout=10,
+            sslmode="require",
+        )
+        self._conn.autocommit = True
+
+    def execute(self, sql, params=None):
+        query = sql.strip()
+        upper = query.upper()
+
+        if upper == "BEGIN IMMEDIATE":
+            self._conn.autocommit = False
+            cur = self._conn.cursor()
+            cur.execute("BEGIN")
+            # SQLite's BEGIN IMMEDIATE reserves the write transaction up front.
+            # Acquire consistent PostgreSQL table locks to avoid check/update races.
+            cur.execute(
+                "LOCK TABLE users, books, transactions, reservations, queue_entries "
+                "IN SHARE ROW EXCLUSIVE MODE"
+            )
+            return PgCursorWrapper(cur)
+
+        if upper.startswith("PRAGMA"):
+            return PgCursorWrapper(self._conn.cursor())
+
+        pg_sql = query.replace("?", "%s")
+        pg_sql = re.sub(r"\bMIN\s*\(", "LEAST(", pg_sql, flags=re.IGNORECASE)
+
+        lastrowid = None
+        if upper.startswith("INSERT INTO RESERVATIONS") and "RETURNING" not in upper:
+            pg_sql += " RETURNING id"
+
+        cur = self._conn.cursor()
+        cur.execute(pg_sql, params or ())
+        if " RETURNING ID" in pg_sql.upper():
+            inserted = cur.fetchone()
+            lastrowid = inserted["id"] if inserted else None
+        return PgCursorWrapper(cur, lastrowid=lastrowid)
+
+    def executemany(self, sql, seq_of_params):
+        pg_sql = sql.strip().replace("?", "%s")
+        cur = self._conn.cursor()
+        cur.executemany(pg_sql, seq_of_params)
+        return PgCursorWrapper(cur)
+
+    def commit(self):
+        if not self._conn.autocommit:
+            self._conn.commit()
+            self._conn.autocommit = True
+
+    def rollback(self):
+        if not self._conn.autocommit:
+            self._conn.rollback()
+            self._conn.autocommit = True
+
+    def close(self):
+        self._conn.close()
+
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DATABASE, timeout=15)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
-        g.db.execute("PRAGMA busy_timeout = 15000")
-        # WAL reduces reader/writer contention.
-        g.db.execute("PRAGMA journal_mode = WAL")
-        g.db.execute("PRAGMA synchronous = NORMAL")
+        g.db = PgConnWrapper(DATABASE_URL)
     return g.db
 
 
@@ -173,62 +251,145 @@ def close_db(_exc=None):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    username      TEXT UNIQUE NOT NULL,
+    id BIGSERIAL PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
-    full_name     TEXT NOT NULL,
-    student_id    TEXT UNIQUE,
-    email         TEXT UNIQUE,
-    role          TEXT NOT NULL DEFAULT 'student'
-                  CHECK (role IN ('student','librarian','admin'))
+    full_name TEXT NOT NULL,
+    student_id TEXT UNIQUE,
+    email TEXT UNIQUE,
+    role TEXT NOT NULL DEFAULT 'student'
+         CHECK (role IN ('student','librarian','admin')),
+    must_change_password INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS books (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    isbn             TEXT,
-    title            TEXT NOT NULL,
-    author           TEXT NOT NULL,
-    category         TEXT,
-    total_copies     INTEGER NOT NULL DEFAULT 1 CHECK (total_copies >= 1),
+    id BIGSERIAL PRIMARY KEY,
+    isbn TEXT,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    category TEXT,
+    total_copies INTEGER NOT NULL DEFAULT 1 CHECK (total_copies >= 1),
     available_copies INTEGER NOT NULL DEFAULT 1
-                     CHECK (available_copies >= 0 AND available_copies <= total_copies)
+        CHECK (available_copies >= 0 AND available_copies <= total_copies)
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id     INTEGER NOT NULL REFERENCES books(id),
-    user_id     INTEGER NOT NULL REFERENCES users(id),
+    id BIGSERIAL PRIMARY KEY,
+    book_id BIGINT NOT NULL REFERENCES books(id),
+    user_id BIGINT NOT NULL REFERENCES users(id),
     borrow_date TEXT NOT NULL,
-    due_date    TEXT NOT NULL,
+    due_date TEXT NOT NULL,
     return_date TEXT,
-    status      TEXT NOT NULL DEFAULT 'borrowed'
-                CHECK (status IN ('borrowed','returned','overdue'))
+    status TEXT NOT NULL DEFAULT 'borrowed'
+        CHECK (status IN ('borrowed','returned','overdue')),
+    renewals INTEGER NOT NULL DEFAULT 0,
+    fine_paid INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS reservations (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    status     TEXT NOT NULL DEFAULT 'pending'
-               CHECK (status IN ('pending','ready','fulfilled','cancelled','expired')),
+    id BIGSERIAL PRIMARY KEY,
+    book_id BIGINT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','ready','fulfilled','cancelled','expired')),
     created_at TEXT NOT NULL,
-    ready_at   TEXT,
+    ready_at TEXT,
     expires_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS queue_entries (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    book_id        INTEGER REFERENCES books(id) ON DELETE SET NULL,
-    transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
-    action         TEXT NOT NULL CHECK (action IN ('borrow','return')),
-    status         TEXT NOT NULL DEFAULT 'waiting'
-                   CHECK (status IN ('waiting','done','cancelled')),
-    created_at     TEXT NOT NULL,
-    served_at      TEXT,
-    served_by      INTEGER REFERENCES users(id)
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    book_id BIGINT REFERENCES books(id) ON DELETE SET NULL,
+    transaction_id BIGINT REFERENCES transactions(id) ON DELETE SET NULL,
+    action TEXT NOT NULL CHECK (action IN ('borrow','return')),
+    status TEXT NOT NULL DEFAULT 'waiting'
+        CHECK (status IN ('waiting','done','cancelled')),
+    created_at TEXT NOT NULL,
+    served_at TEXT,
+    served_by BIGINT REFERENCES users(id)
 );
 """
+
+
+def _pg_columns(conn, table_name):
+    rows = conn.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = ?",
+        (table_name,),
+    ).fetchall()
+    return {row["column_name"] for row in rows}
+
+
+def init_db():
+    """Create/migrate the Neon schema, clean legacy demo users and seed books."""
+    conn = PgConnWrapper(DATABASE_URL)
+    try:
+        for statement in SCHEMA.strip().split(";"):
+            if statement.strip():
+                conn.execute(statement)
+
+        migrations = (
+            ("users", "must_change_password",
+             "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+             "must_change_password INTEGER NOT NULL DEFAULT 0"),
+            ("transactions", "renewals",
+             "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS "
+             "renewals INTEGER NOT NULL DEFAULT 0"),
+            ("transactions", "fine_paid",
+             "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS "
+             "fine_paid INTEGER NOT NULL DEFAULT 0"),
+            ("reservations", "ready_at",
+             "ALTER TABLE reservations ADD COLUMN IF NOT EXISTS ready_at TEXT"),
+            ("reservations", "expires_at",
+             "ALTER TABLE reservations ADD COLUMN IF NOT EXISTS expires_at TEXT"),
+        )
+        for table, column, ddl in migrations:
+            if column not in _pg_columns(conn, table):
+                conn.execute(ddl)
+
+        for statement in (
+            "CREATE INDEX IF NOT EXISTS idx_queue_waiting_order "
+            "ON queue_entries(status, action, created_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_queue_user_book "
+            "ON queue_entries(user_id, book_id, action, status)",
+            "CREATE INDEX IF NOT EXISTS idx_reservations_book_order "
+            "ON reservations(book_id, status, created_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_transactions_user_book_status "
+            "ON transactions(user_id, book_id, status)",
+        ):
+            conn.execute(statement)
+
+        purge_demo_accounts(conn)
+        bootstrap_admin(conn)
+
+        book_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM books"
+        ).fetchone()["c"]
+        if book_count == 0:
+            books = [
+                ("978-0132350884", "Clean Code", "Robert C. Martin",
+                 "Computer Science", 3, 3),
+                ("978-0134685991", "Effective Java", "Joshua Bloch",
+                 "Computer Science", 2, 2),
+                ("978-0062316097", "Sapiens", "Yuval Noah Harari",
+                 "History", 4, 4),
+                ("978-0143127741", "The Body Keeps the Score", "Bessel van der Kolk",
+                 "Psychology", 2, 2),
+                ("978-1501139154", "Educated", "Tara Westover",
+                 "Biography", 1, 1),
+                ("978-0321563842", "The C Programming Language", "Brian W. Kernighan",
+                 "Computer Science", 3, 3),
+                ("978-0061120084", "To Kill a Mockingbird", "Harper Lee",
+                 "Fiction", 5, 5),
+            ]
+            conn.executemany(
+                "INSERT INTO books(isbn, title, author, category, total_copies, "
+                "available_copies) VALUES (?,?,?,?,?,?)",
+                books,
+            )
+    finally:
+        conn.close()
 
 
 def now_iso():
@@ -550,7 +711,7 @@ def purge_demo_accounts(conn):
             continue
         try:
             conn.execute("DELETE FROM users WHERE id=?", (row["id"],))
-        except sqlite3.IntegrityError:
+        except psycopg2.IntegrityError:
             conn.execute(
                 "UPDATE users SET password_hash=?, role='student' WHERE id=?",
                 (generate_password_hash(secrets.token_urlsafe(32)), row["id"]))
@@ -570,8 +731,18 @@ def bootstrap_admin(conn):
     if conn.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
         return
     username = (os.environ.get("ADMIN_USERNAME") or DEFAULT_ADMIN_USERNAME).strip()
-    password = os.environ.get("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
-    if len(password) < 8:
+    configured_password = os.environ.get("ADMIN_PASSWORD")
+    if ON_VERCEL and not configured_password:
+        raise RuntimeError(
+            "ADMIN_PASSWORD is missing. Set a strong initial administrator "
+            "password in Vercel Environment Variables."
+        )
+    password = configured_password or DEFAULT_ADMIN_PASSWORD
+    if ON_VERCEL:
+        problem = password_problem(password)
+        if problem:
+            raise RuntimeError("ADMIN_PASSWORD is too weak: " + problem)
+    elif len(password) < 8:
         warnings.warn("ADMIN_PASSWORD must be at least 8 characters; "
                       "admin account not created.")
         return
@@ -592,68 +763,6 @@ def bootstrap_admin(conn):
          None, None, 0 if os.environ.get("ADMIN_PASSWORD") else 1))
 
 
-def init_db():
-    """Create tables, migrate older databases, clean legacy demo accounts and seed data."""
-    conn = sqlite3.connect(DATABASE)
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript(SCHEMA)
-        reservation_columns = {row["name"] for row in conn.execute(
-            "PRAGMA table_info(reservations)")}
-        if "ready_at" not in reservation_columns:
-            conn.execute("ALTER TABLE reservations ADD COLUMN ready_at TEXT")
-        if "expires_at" not in reservation_columns:
-            conn.execute("ALTER TABLE reservations ADD COLUMN expires_at TEXT")
-
-        # Columns added for renewals, fines and forced password change.
-        for table, col, ddl in (
-            ("transactions", "renewals", "INTEGER NOT NULL DEFAULT 0"),
-            ("transactions", "fine_paid", "INTEGER NOT NULL DEFAULT 0"),
-            ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-            if col not in cols:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
-
-        conn.executescript("""
-            CREATE INDEX IF NOT EXISTS idx_queue_waiting_order
-                ON queue_entries(status, action, created_at, id);
-            CREATE INDEX IF NOT EXISTS idx_queue_user_book
-                ON queue_entries(user_id, book_id, action, status);
-            CREATE INDEX IF NOT EXISTS idx_reservations_book_order
-                ON reservations(book_id, status, created_at, id);
-            CREATE INDEX IF NOT EXISTS idx_transactions_user_book_status
-                ON transactions(user_id, book_id, status);
-        """)
-
-        purge_demo_accounts(conn)
-        bootstrap_admin(conn)
-
-        if conn.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 0:
-            books = [
-                ("978-0132350884", "Clean Code", "Robert C. Martin",
-                 "Computer Science", 3, 3),
-                ("978-0134685991", "Effective Java", "Joshua Bloch",
-                 "Computer Science", 2, 2),
-                ("978-0062316097", "Sapiens", "Yuval Noah Harari",
-                 "History", 4, 4),
-                ("978-0143127741", "The Body Keeps the Score", "Bessel van der Kolk",
-                 "Psychology", 2, 2),
-                ("978-1501139154", "Educated", "Tara Westover",
-                 "Biography", 1, 1),
-                ("978-0321563842", "The C Programming Language", "Brian W. Kernighan",
-                 "Computer Science", 3, 3),
-                ("978-0061120084", "To Kill a Mockingbird", "Harper Lee",
-                 "Fiction", 5, 5),
-            ]
-            conn.executemany(
-                "INSERT INTO books(isbn, title, author, category, total_copies, available_copies) "
-                "VALUES (?,?,?,?,?,?)", books)
-
-        conn.commit()
-    finally:
-        conn.close()
 
 
 # --------------------------------------------------------------------------
@@ -773,7 +882,7 @@ def register():
                     (username, generate_password_hash(password),
                      full_name, student_id, None))
                 db.commit()
-            except sqlite3.IntegrityError:
+            except psycopg2.IntegrityError:
                 # REFINED: two simultaneous sign-ups used to cause a 500.
                 db.rollback()
                 flash("That username or student ID is already registered.", "error")
@@ -2675,5 +2784,7 @@ app.jinja_loader = DictLoader(TEMPLATES)
 # --------------------------------------------------------------------------
 init_db()
 
+if __name__ == "__main__":
+    app.run(debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes"))
 if __name__ == "__main__":
     app.run(debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes"))

@@ -1830,6 +1830,11 @@ TEMPLATES = {
   .auth-form h2{margin:0 0 4px;font-family:var(--serif);font-size:23px;font-weight:600}
   .auth.single{grid-template-columns:1fr;max-width:540px}
 
+  /* ---------- "See password" toggle ---------- */
+  .show-pw{display:flex;align-items:center;gap:8px;margin:10px 0 0}
+  .show-pw input{width:18px;height:18px;min-height:0;padding:0;margin:0;accent-color:var(--brand);cursor:pointer}
+  .show-pw label{display:inline;margin:0;font-size:14px;font-weight:500;color:var(--muted);cursor:pointer}
+
   /* ---------- misc ---------- */
   .callout{background:var(--paper);border:1px solid var(--line);border-left:4px solid var(--brand-line);
            border-radius:var(--radius);padding:12px 16px;font-size:14.5px;color:#46546a}
@@ -1972,6 +1977,25 @@ TEMPLATES = {
 </main>
 <footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready. Overdue books are fined ₱{{ fine_per_day }} per day.</footer>
 <script>
+  // "See password" checkbox for every form that has password fields.
+  document.querySelectorAll('form').forEach(function (form, n) {
+    var fields = form.querySelectorAll('input[type="password"]');
+    if (!fields.length) return;
+    var wrap = document.createElement('div');
+    wrap.className = 'show-pw';
+    var box = document.createElement('input');
+    box.type = 'checkbox';
+    box.id = 'show-pw-' + n;
+    var label = document.createElement('label');
+    label.htmlFor = box.id;
+    label.textContent = 'See password';
+    wrap.appendChild(box);
+    wrap.appendChild(label);
+    fields[fields.length - 1].insertAdjacentElement('afterend', wrap);
+    box.addEventListener('change', function () {
+      fields.forEach(function (f) { f.type = box.checked ? 'text' : 'password'; });
+    });
+  });
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (e) {
       if (!window.confirm(f.getAttribute('data-confirm'))) e.preventDefault();

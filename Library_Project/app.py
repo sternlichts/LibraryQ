@@ -5,6 +5,9 @@ A single-file Flask + SQLite web application.
 
 Features
   * Student / Librarian / Admin accounts (hashed passwords)
+  * Public registration creates STUDENT accounts only (strong password +
+    password confirmation required; no email collected)
+  * Librarian and admin accounts can only be created by an existing admin
   * Book inventory: search, view availability, admin CRUD
   * Book reservations (pending -> ready -> fulfilled / cancelled / expired)
   * Virtual first-come-first-served queue for BORROW and RETURN transactions
@@ -14,14 +17,16 @@ Features
 
 Run:
     pip install flask
+    export SECRET_KEY="<long random string>"
     python app.py
     open http://127.0.0.1:5000
 
-Demo accounts:
-    admin     / admin123
-    librarian / lib123
-    juan      / student123
-    ana       / student123
+Administrator login (created automatically on first start):
+    Username: LibAdmin
+    Password: Admin_2O26*
+Override with ADMIN_USERNAME / ADMIN_PASSWORD environment variables if wanted.
+There are no other built-in accounts. Students register themselves; the admin
+promotes librarians from the Users page.
 """
 
 import functools
@@ -31,6 +36,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import string
 import time
 import warnings
 from datetime import datetime, timedelta
@@ -59,6 +65,23 @@ LOAN_DAYS = 14           # borrowing period
 AVG_SERVICE_MINUTES = 2  # used for wait-time estimates
 RESERVATION_HOLD_HOURS = 48
 DASHBOARD_REFRESH_SECONDS = 15
+
+# Usernames that students may not register (prevents look-alike staff names).
+# Built-in administrator login (override with ADMIN_USERNAME / ADMIN_PASSWORD).
+DEFAULT_ADMIN_USERNAME = "LibAdmin"
+DEFAULT_ADMIN_PASSWORD = "Admin_2O26*"
+
+RESERVED_USERNAME_PREFIXES = ("admin", "libadmin", "librarian", "staff", "root",
+                              "system")
+
+# Old demo credentials. Only used to clean them out of databases created by
+# earlier versions of this app (see purge_demo_accounts).
+_LEGACY_DEMO_ACCOUNTS = (
+    ("admin", "admin123"),
+    ("librarian", "lib123"),
+    ("juan", "student123"),
+    ("ana", "student123"),
+)
 
 # REFINED: never run a public deployment with the well-known development key
 # (anyone could forge an admin session with it).
@@ -89,7 +112,28 @@ LOGIN_MAX_ATTEMPTS = 5
 _login_attempts = {}  # (ip, username) -> [timestamps]
 _DUMMY_HASH = generate_password_hash("not-a-real-password")
 
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PASSWORD_MIN_LENGTH = 8
+PASSWORD_MAX_LENGTH = 128
+
+
+def password_problem(password):
+    """Return a message describing why the password is too weak, or None.
+
+    Policy: 8-128 characters with at least one uppercase letter, one
+    lowercase letter, one number and one special character.
+    """
+    if not (PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH):
+        return (f"Password must be {PASSWORD_MIN_LENGTH}–{PASSWORD_MAX_LENGTH} "
+                "characters long.")
+    if not re.search(r"[A-Z]", password):
+        return "Password must include at least one uppercase letter."
+    if not re.search(r"[a-z]", password):
+        return "Password must include at least one lowercase letter."
+    if not re.search(r"[0-9]", password):
+        return "Password must include at least one number."
+    if not any(ch in string.punctuation for ch in password):
+        return "Password must include at least one special character (for example ! @ # $ % & *)."
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -269,6 +313,8 @@ def security_checks():
         if user is None:
             session.clear()
         else:
+            # The role is always re-read from the database, so a demotion or
+            # a forged role in the cookie never grants staff access.
             session.update(
                 username=user["username"],
                 full_name=user["full_name"],
@@ -426,8 +472,61 @@ def annotate_queue(db, waiting):
     return result
 
 
+def purge_demo_accounts(conn):
+    """Remove leftover demo users created by older versions of this app.
+
+    A legacy account is only touched if its password is STILL the published
+    demo password, so a real account that happens to share a name (and has a
+    different password) is never affected. If the account has loan history it
+    cannot be deleted, so it is demoted to a student and locked with a random
+    password instead.
+    """
+    for username, password in _LEGACY_DEMO_ACCOUNTS:
+        row = conn.execute(
+            "SELECT id, password_hash FROM users WHERE username=?",
+            (username,)).fetchone()
+        if row is None or not check_password_hash(row["password_hash"], password):
+            continue
+        try:
+            conn.execute("DELETE FROM users WHERE id=?", (row["id"],))
+        except sqlite3.IntegrityError:
+            conn.execute(
+                "UPDATE users SET password_hash=?, role='student' WHERE id=?",
+                (generate_password_hash(secrets.token_urlsafe(32)), row["id"]))
+
+
+def bootstrap_admin(conn):
+    """Make sure the administrator account exists.
+
+    Credentials come from ADMIN_USERNAME / ADMIN_PASSWORD when set, otherwise
+    from DEFAULT_ADMIN_USERNAME / DEFAULT_ADMIN_PASSWORD. An existing account
+    is never overwritten, so a password changed later is kept.
+    """
+    username = (os.environ.get("ADMIN_USERNAME") or DEFAULT_ADMIN_USERNAME).strip()
+    password = os.environ.get("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
+    if len(password) < 8:
+        warnings.warn("ADMIN_PASSWORD must be at least 8 characters; "
+                      "admin account not created.")
+        return
+    existing = conn.execute(
+        "SELECT username, role FROM users WHERE lower(username)=lower(?)",
+        (username,)).fetchone()
+    if existing:
+        if existing["role"] != "admin":
+            warnings.warn(f"The username '{existing['username']}' already exists "
+                          "as a non-admin account; promote it from the Users "
+                          "page or choose a different ADMIN_USERNAME.")
+        return
+    conn.execute(
+        "INSERT INTO users(username, password_hash, full_name, student_id, email, role) "
+        "VALUES (?,?,?,?,?,'admin')",
+        (username, generate_password_hash(password),
+         (os.environ.get("ADMIN_FULL_NAME") or "Library Administrator").strip(),
+         None, None))
+
+
 def init_db():
-    """Create tables and seed demo data on first run."""
+    """Create tables, clean out legacy demo accounts and seed first-run data."""
     conn = sqlite3.connect(DATABASE)
     try:
         conn.row_factory = sqlite3.Row
@@ -450,20 +549,8 @@ def init_db():
                 ON transactions(user_id, book_id, status);
         """)
 
-        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            users = [
-                ("admin", generate_password_hash("admin123"),
-                 "System Administrator", None, "admin@library.edu", "admin"),
-                ("librarian", generate_password_hash("lib123"),
-                 "Maria Santos", None, "librarian@library.edu", "librarian"),
-                ("juan", generate_password_hash("student123"),
-                 "Juan Dela Cruz", "2021-00123", "juan@uni.edu", "student"),
-                ("ana", generate_password_hash("student123"),
-                 "Ana Reyes", "2021-00456", "ana@uni.edu", "student"),
-            ]
-            conn.executemany(
-                "INSERT INTO users(username, password_hash, full_name, student_id, email, role) "
-                "VALUES (?,?,?,?,?,?)", users)
+        purge_demo_accounts(conn)
+        bootstrap_admin(conn)
 
         if conn.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 0:
             books = [
@@ -566,33 +653,37 @@ def healthz():
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
+    # Registration is for new students only; signed-in users have no use for it.
+    if "user_id" in session:
+        return redirect(url_for("home"))
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
         full_name = request.form.get("full_name", "").strip()
         student_id = request.form.get("student_id", "").strip() or None
-        email = request.form.get("email", "").strip().lower() or None
+        # NOTE: no "role" field is ever read from the form. Every account
+        # created here is a student; staff roles are granted by an admin only.
 
         db = get_db()
         if not username or not password or not full_name:
             flash("Username, password and full name are required.", "error")
         elif not (3 <= len(username) <= 30 and username.isascii() and username.isalpha()):
             flash("Username must be 3–30 letters only. Numbers, spaces and symbols are not allowed.", "error")
-        elif not (8 <= len(password) <= 128):
-            flash("Password must be 8–128 characters.", "error")
+        elif username.lower().startswith(RESERVED_USERNAME_PREFIXES):
+            flash("That username is reserved. Please choose another.", "error")
+        elif password_problem(password):
+            flash(password_problem(password), "error")
+        elif password != confirm_password:
+            flash("Passwords do not match.", "error")
         elif len(full_name) > 100:
             flash("Full name is too long.", "error")
         elif student_id and len(student_id) > 30:
             flash("Student ID is too long.", "error")
-        elif email and (len(email) > 254 or not EMAIL_RE.match(email)):
-            flash("Enter a valid email address.", "error")
-        # REFINED: usernames/emails are compared case-insensitively.
+        # REFINED: usernames are compared case-insensitively.
         elif db.execute("SELECT 1 FROM users WHERE lower(username)=lower(?)",
                         (username,)).fetchone():
             flash("That username is already taken.", "error")
-        elif email and db.execute("SELECT 1 FROM users WHERE lower(email)=?",
-                                  (email,)).fetchone():
-            flash("That email address is already registered.", "error")
         elif student_id and db.execute("SELECT 1 FROM users WHERE student_id=?",
                                        (student_id,)).fetchone():
             flash("That student ID is already registered.", "error")
@@ -602,12 +693,12 @@ def register():
                     "INSERT INTO users(username, password_hash, full_name, student_id, email, role) "
                     "VALUES (?,?,?,?,?,'student')",
                     (username, generate_password_hash(password),
-                     full_name, student_id, email))
+                     full_name, student_id, None))
                 db.commit()
             except sqlite3.IntegrityError:
                 # REFINED: two simultaneous sign-ups used to cause a 500.
                 db.rollback()
-                flash("That username, email or student ID is already registered.", "error")
+                flash("That username or student ID is already registered.", "error")
             else:
                 flash("Account created. You may now log in.", "success")
                 return redirect(url_for("login"))
@@ -1464,8 +1555,6 @@ TEMPLATES = {
   .auth-side dd{margin:2px 0 12px;color:#44546b;font-size:14px}
   .auth-form{padding:40px 34px;background:#fff}
   .auth-form h2{margin:0 0 4px;font-family:var(--serif);font-size:23px;font-weight:600}
-  .demo{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
-  .demo .row{margin-top:8px}
   .auth.single{grid-template-columns:1fr;max-width:540px}
 
   /* ---------- misc ---------- */
@@ -1649,27 +1738,8 @@ TEMPLATES = {
       <div style="margin-top:22px"><button class="btn block">Sign in</button></div>
     </form>
     <p class="muted" style="margin-top:18px">New student? <a href="{{ url_for('register') }}">Create an account</a></p>
-    <div class="demo">
-      <span class="muted">Demonstration accounts. Select one to fill in the form.</span>
-      <div class="row">
-        <button type="button" class="btn small ghost chip" data-u="juan" data-p="student123">Student</button>
-        <button type="button" class="btn small ghost chip" data-u="librarian" data-p="lib123">Librarian</button>
-        <button type="button" class="btn small ghost chip" data-u="admin" data-p="admin123">Administrator</button>
-      </div>
-    </div>
   </div>
 </div>
-{% endblock %}
-{% block scripts %}
-<script>
-  document.querySelectorAll('.chip').forEach(function (c) {
-    c.addEventListener('click', function () {
-      document.getElementById('username').value = c.dataset.u;
-      document.getElementById('password').value = c.dataset.p;
-      document.getElementById('password').focus();
-    });
-  });
-</script>
 {% endblock %}
 """,
 
@@ -1680,7 +1750,7 @@ TEMPLATES = {
 <div class="auth single">
   <div class="auth-form">
     <h2>Student registration</h2>
-    <p class="muted">Fields marked * are required.</p>
+    <p class="muted">Fields marked * are required. Accounts created here are student accounts.</p>
     <form method="post">
       <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <label for="full_name">Full name *</label>
@@ -1689,17 +1759,32 @@ TEMPLATES = {
       <input id="username" name="username" minlength="3" maxlength="30" pattern="[A-Za-z]{3,30}" title="Use 3–30 letters only; no numbers or symbols." required>
       <div class="hint">3–30 letters only. No numbers, spaces or symbols.</div>
       <label for="password">Password *</label>
-      <input id="password" type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required>
-      <div class="hint">At least 8 characters.</div>
+      <input id="password" type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password"
+             pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{8,128}"
+             title="At least 8 characters, with an uppercase letter, a lowercase letter, a number and a special character." required>
+      <div class="hint">At least 8 characters, including an uppercase letter, a lowercase letter, a number and a special character.</div>
+      <label for="confirm_password">Confirm password *</label>
+      <input id="confirm_password" type="password" name="confirm_password" maxlength="128" autocomplete="new-password" required>
       <label for="student_id">Student ID</label>
       <input id="student_id" name="student_id" maxlength="30" placeholder="e.g. 2021-00123">
-      <label for="email">University email</label>
-      <input id="email" type="email" name="email" maxlength="254" placeholder="name@university.edu">
       <div style="margin-top:22px"><button class="btn block">Create account</button></div>
     </form>
     <p class="muted" style="margin-top:18px">Already registered? <a href="{{ url_for('login') }}">Sign in</a></p>
   </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    var p = document.getElementById('password');
+    var c = document.getElementById('confirm_password');
+    function check() {
+      c.setCustomValidity(c.value && c.value !== p.value ? 'Passwords do not match.' : '');
+    }
+    p.addEventListener('input', check);
+    c.addEventListener('input', check);
+  })();
+</script>
 {% endblock %}
 """,
 
@@ -2132,19 +2217,18 @@ TEMPLATES = {
 {% block content %}
 <div class="page-head">
   <h1>Users</h1>
-  <p>Set the role for each account. You cannot change your own role.</p>
+  <p>Set the role for each account. You cannot change your own role. Students register themselves; promote a user to librarian or admin here.</p>
 </div>
 <div class="card">
   <div class="table-wrap">
   <table>
-    <thead><tr><th>Name</th><th>Student ID</th><th>Email</th><th>On loan</th><th>Role</th></tr></thead>
+    <thead><tr><th>Name</th><th>Student ID</th><th>On loan</th><th>Role</th></tr></thead>
     <tbody>
       {% for u in users %}
       <tr>
         <td class="primary" data-label="Name"><b>{{ u.full_name }}</b>{% if u.id == session.get('user_id') %} <span class="tag">You</span>{% endif %}
             <span class="muted">{{ u.username }}</span></td>
         <td data-label="Student ID" class="muted">{{ u.student_id or '—' }}</td>
-        <td data-label="Email" class="muted">{{ u.email or '—' }}</td>
         <td data-label="On loan">{{ u.on_loan }}</td>
         <td data-label="Role">
           {% if u.id == session.get('user_id') %}

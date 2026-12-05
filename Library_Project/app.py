@@ -25,16 +25,23 @@ Features
     changed at next sign-in); the built-in default admin password must be
     changed on first login
 
-  * NEW: students can cancel their own reservations
-  * NEW: "Issue & Return" desk page for walk-in checkout and return
-  * NEW: in-app notifications (reservation ready/expired, due soon, overdue)
-  * NEW: audit log of staff / admin actions (admin page)
-  * NEW: fines are stored at return time (changing FINE_PER_DAY no longer
+  * Students can cancel their own reservations
+  * "Issue & Return" desk page for walk-in checkout and return
+  * In-app notifications:
+      - STUDENTS are notified when a reservation is ready / expired /
+        cancelled, when staff serve their borrow request or issue their
+        reservation, when their return is processed, and for due soon /
+        overdue / fines
+      - STAFF (librarians and admins) are notified when a student reserves a
+        book, joins the borrow or return queue, or cancels a reservation /
+        leaves a queue
+  * Audit log of staff / admin actions (admin page)
+  * Fines are stored at return time (changing FINE_PER_DAY no longer
     rewrites history); admins can waive a fine; accounts with unpaid fines
     cannot be deleted
-  * NEW: login throttling stored in the database (works on serverless)
-  * NEW: pagination on long lists
-  * NEW: reports page with CSV export
+  * Login throttling stored in the database (works on serverless)
+  * Pagination on long lists
+  * Reports page with CSV export
 
 Run:
     pip install -r requirements.txt
@@ -240,7 +247,11 @@ class PgConnWrapper:
         pg_sql = re.sub(r"\bMIN\s*\(", "LEAST(", pg_sql, flags=re.IGNORECASE)
 
         lastrowid = None
-        if upper.startswith("INSERT INTO RESERVATIONS") and "RETURNING" not in upper:
+        # Reservations and queue entries return their new id so callers can
+        # build per-row notification keys.
+        if ((upper.startswith("INSERT INTO RESERVATIONS")
+             or upper.startswith("INSERT INTO QUEUE_ENTRIES"))
+                and "RETURNING" not in upper):
             pg_sql += " RETURNING id"
 
         cur = self._conn.cursor()
@@ -626,6 +637,20 @@ def notify(db, user_id, message, kind="info", link="/my/queue", dedupe=None):
         "INSERT INTO notifications(user_id, message, kind, link, created_at, dedupe_key) "
         "VALUES (?,?,?,?,?,?) ON CONFLICT (user_id, dedupe_key) DO NOTHING",
         (user_id, message[:500], kind, link, now_iso(), dedupe))
+
+
+def notify_staff(db, message, kind="info", link="/librarian", dedupe=None):
+    """Send one notification to every librarian and admin account.
+
+    Call it inside the same transaction as the student's action so the
+    notice only exists if the action succeeded.
+    """
+    db.execute(
+        "INSERT INTO notifications(user_id, message, kind, link, created_at, dedupe_key) "
+        "SELECT id, ?::text, ?::text, ?::text, ?::text, ?::text FROM users "
+        "WHERE role IN ('librarian','admin') "
+        "ON CONFLICT (user_id, dedupe_key) DO NOTHING",
+        (message[:500], kind, link, now_iso(), dedupe))
 
 
 def generate_due_notifications(db):
@@ -1291,6 +1316,14 @@ def reserve(book_id):
             status = db.execute(
                 "SELECT status FROM reservations WHERE id=?", (cur.lastrowid,)
             ).fetchone()["status"]
+            # Tell every librarian / admin about the new reservation.
+            notify_staff(
+                db,
+                f"{session.get('full_name')} reserved “{book['title']}”"
+                + (" (a copy is ready for pickup)." if status == "ready"
+                   else " (waiting for a copy)."),
+                kind="info", link="/librarian",
+                dedupe=f"staff-res-{cur.lastrowid}")
             db.commit()
             if status == "ready":
                 flash(f"{book['title']} is ready for pickup. Collect within "
@@ -1328,6 +1361,12 @@ def reservation_cancel(res_id):
             db.execute("UPDATE reservations SET status='cancelled' "
                        "WHERE id=? AND status IN ('pending','ready')", (res_id,))
             allocate_reservations(db, res["book_id"])
+            notify_staff(
+                db,
+                f"{session.get('full_name')} cancelled their reservation for "
+                f"“{res['title']}”.",
+                kind="warn", link="/librarian",
+                dedupe=f"staff-rescancel-{res_id}")
             db.commit()
             flash(f"Reservation for “{res['title']}” cancelled.", "info")
     except Exception:
@@ -1374,10 +1413,16 @@ def queue_join():
                 flash("You are already queued, have this book on loan, "
                       "or have an active reservation.", "info")
                 return redirect(url_for("book_detail", book_id=book_id))
-            db.execute(
+            cur = db.execute(
                 "INSERT INTO queue_entries(user_id,book_id,action,status,created_at) "
                 "VALUES (?,?,?,'waiting',?)",
                 (user_id, book_id, "borrow", now_iso()))
+            notify_staff(
+                db,
+                f"{session.get('full_name')} joined the borrow queue for "
+                f"“{book['title']}”.",
+                kind="info", link="/librarian",
+                dedupe=f"staff-queue-{cur.lastrowid}")
             db.commit()
             flash(f"You joined the borrow queue for “{book['title']}”. "
                   "Reservations are served first.", "success")
@@ -1385,8 +1430,8 @@ def queue_join():
 
         transaction_id = request.form.get("transaction_id", type=int)
         tx = db.execute(
-            "SELECT * FROM transactions WHERE id=? AND user_id=? "
-            "AND status IN ('borrowed','overdue')",
+            "SELECT t.*, b.title FROM transactions t JOIN books b ON b.id=t.book_id "
+            "WHERE t.id=? AND t.user_id=? AND t.status IN ('borrowed','overdue')",
             (transaction_id, user_id)).fetchone()
         if tx is None:
             db.rollback()
@@ -1400,10 +1445,16 @@ def queue_join():
             db.rollback()
             flash("You are already in the return queue for this book.", "info")
             return redirect(url_for("my_queue"))
-        db.execute(
+        cur = db.execute(
             "INSERT INTO queue_entries(user_id,book_id,transaction_id,action,status,created_at) "
             "VALUES (?,?,?,'return','waiting',?)",
             (user_id, tx["book_id"], transaction_id, now_iso()))
+        notify_staff(
+            db,
+            f"{session.get('full_name')} joined the return queue for "
+            f"“{tx['title']}”.",
+            kind="info", link="/librarian",
+            dedupe=f"staff-queue-{cur.lastrowid}")
         db.commit()
         flash("You joined the return queue.", "success")
     except Exception:
@@ -1418,8 +1469,10 @@ def queue_cancel(entry_id):
     db = get_db()
     try:
         db.execute("BEGIN IMMEDIATE")
-        entry = db.execute("SELECT * FROM queue_entries WHERE id=? AND status='waiting'",
-                           (entry_id,)).fetchone()
+        entry = db.execute(
+            "SELECT q.*, b.title FROM queue_entries q "
+            "LEFT JOIN books b ON b.id=q.book_id "
+            "WHERE q.id=? AND q.status='waiting'", (entry_id,)).fetchone()
         if entry is None:
             db.rollback()
             flash("That queue entry is no longer waiting.", "error")
@@ -1431,8 +1484,22 @@ def queue_cancel(entry_id):
             db.execute("UPDATE queue_entries SET status='cancelled' "
                        "WHERE id=? AND status='waiting'", (entry_id,))
             if entry["user_id"] != session["user_id"]:
+                # Staff removed a student's entry: tell the student.
                 audit(db, "queue.remove", f"queue#{entry_id}",
                       f"{entry['action']} entry of user #{entry['user_id']}")
+                notify(db, entry["user_id"],
+                       f"Your {entry['action']} queue request"
+                       + (f" for “{entry['title']}”" if entry["title"] else "")
+                       + " was removed by library staff.",
+                       kind="warn", dedupe=f"queue-removed-{entry_id}")
+            else:
+                # The student left the line: tell the staff.
+                notify_staff(
+                    db,
+                    f"{session.get('full_name')} left the {entry['action']} queue"
+                    + (f" for “{entry['title']}”." if entry["title"] else "."),
+                    kind="warn", link="/librarian",
+                    dedupe=f"staff-queue-left-{entry_id}")
             db.commit()
             flash("Queue entry cancelled.", "info")
     except Exception:
@@ -1617,6 +1684,11 @@ def serve_queue(entry_id):
                 "VALUES (?,?,?,?,'borrowed')",
                 (book["id"], entry["user_id"], now.date().isoformat(), due_date))
             message = f"Borrow served — “{book['title']}” issued (due {due_date})."
+            # Tell the student their borrow request was served.
+            notify(db, entry["user_id"],
+                   f"Your borrow request was served: “{book['title']}” has been "
+                   f"issued to you. Due on {due_date}.",
+                   kind="success", dedupe=f"served-borrow-{entry_id}")
         else:
             tx = db.execute(
                 """SELECT t.*,b.title FROM transactions t JOIN books b ON b.id=t.book_id
@@ -1638,6 +1710,11 @@ def serve_queue(entry_id):
             if next_pending_reservation(db, tx["book_id"]):
                 message += (" A pending reservation now has priority for this copy; "
                             "fulfil it before ordinary borrowing.")
+            # Tell the student their return was processed.
+            notify(db, entry["user_id"],
+                   f"Your return was processed: “{tx['title']}” is back at the "
+                   "library. Thank you!",
+                   kind="success", dedupe=f"served-return-{entry_id}")
         updated = db.execute(
             "UPDATE queue_entries SET status='done',served_at=?,served_by=? "
             "WHERE id=? AND status='waiting'",
@@ -1725,6 +1802,11 @@ def handle_reservation(res_id, decision):
             (res["book_id"], res["user_id"], now.date().isoformat(), due))
         db.execute("UPDATE reservations SET status='fulfilled' "
                    "WHERE id=? AND status='ready'", (res_id,))
+        # Tell the student their reserved book has been issued.
+        notify(db, res["user_id"],
+               f"Your reserved book “{res['title']}” has been issued to you. "
+               f"Due on {due}.",
+               kind="success", dedupe=f"res-issued-{res_id}")
         audit(db, "reservation.fulfill", f"reservation#{res_id}",
               f"“{res['title']}” issued to user #{res['user_id']}, due {due}")
         db.commit()
@@ -1741,12 +1823,21 @@ def handle_reservation(res_id, decision):
 def mark_fine_paid(tx_id):
     """Mark a returned loan's fine as paid (fines on unreturned books keep growing)."""
     db = get_db()
+    row = db.execute(
+        "SELECT user_id, fine_amount FROM transactions WHERE id=? AND fine_paid=0 "
+        "AND fine_waived=0 AND return_date IS NOT NULL AND fine_amount>0",
+        (tx_id,)).fetchone()
     changed = db.execute(
         "UPDATE transactions SET fine_paid=1 "
         "WHERE id=? AND fine_paid=0 AND fine_waived=0 AND return_date IS NOT NULL "
         "AND fine_amount>0", (tx_id,))
     if changed.rowcount:
         audit(db, "fine.paid", f"loan#{tx_id}")
+        if row:
+            notify(db, row["user_id"],
+                   f"Your fine of ₱{row['fine_amount']} was recorded as paid. "
+                   "Thank you!",
+                   kind="success", dedupe=f"fine-paid-{tx_id}")
         flash("Fine marked as paid.", "success")
     else:
         flash("Nothing to mark (book not yet returned, or already settled).", "error")
@@ -1921,6 +2012,11 @@ def desk_return(tx_id):
         message = f"Returned “{tx['title']}” from {tx['full_name']}."
         if late_fine:
             message += f" Late fine due: ₱{late_fine} (see the Fines list)."
+        # Tell the student the return was recorded.
+        notify(db, tx["user_id"],
+               f"Your return was recorded: “{tx['title']}” is back at the library. "
+               "Thank you!",
+               kind="success", dedupe=f"returned-{tx_id}")
         audit(db, "loan.return", f"user:{tx['username']}",
               f"“{tx['title']}” returned at the desk, fine ₱{late_fine}")
         db.commit()
@@ -2884,13 +2980,13 @@ TEMPLATES = {
 {% block content %}
 <div class="page-head">
   <h1>Notifications</h1>
-  <p>Reservation updates, due dates and fines. Items are marked as read when you open this page.</p>
+  <p>{% if session.get('role') in ('librarian','admin') %}New reservations, queue requests and cancellations from students.{% else %}Reservation updates, books issued or returned, due dates and fines.{% endif %} Items are marked as read when you open this page.</p>
 </div>
 {% for n in items %}
 <div class="notif {{ n.kind }} {{ 'is-new' if n.is_new }}">
   <div>
     {{ n.message }}
-    {% if n.link %}<div><a href="{{ n.link }}">Open My Queue</a></div>{% endif %}
+    {% if n.link %}<div><a href="{{ n.link }}">{{ 'Open Service Desk' if n.link.startswith('/librarian') else 'Open My Queue' }}</a></div>{% endif %}
   </div>
   <div class="when">{% if n.is_new %}<span class="tag pending">New</span> {% endif %}{{ n.created_at.replace('T', ' ') }}</div>
 </div>

@@ -249,8 +249,9 @@ def csrf_token():
 
 
 @app.context_processor
-def inject_csrf_token():
-    return {"csrf_token": csrf_token}
+def inject_globals():
+    return {"csrf_token": csrf_token, "loan_days": LOAN_DAYS,
+            "hold_hours": RESERVATION_HOLD_HOURS}
 
 
 @app.before_request
@@ -1291,6 +1292,11 @@ def server_error(_e):
 
 # --------------------------------------------------------------------------
 # Templates (kept inline so the app is a single file)
+#
+# Design notes: academic, white-first interface. Serif headings (Source Serif 4)
+# over a clean sans body (Source Sans 3); both fall back to Georgia / system
+# fonts when offline. One calm blue accent; status colours are muted and used
+# only for state. Square-ish corners, hairline rules, no emoji, no dark panels.
 # --------------------------------------------------------------------------
 TEMPLATES = {
     "base.html": """
@@ -1300,277 +1306,523 @@ TEMPLATES = {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Library Queue System{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&family=Source+Serif+4:wght@500;600;700&display=swap" rel="stylesheet">
 {% block head %}{% endblock %}
 <style>
-  :root{--bg:#f6f7fb;--card:#fff;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;
-        --brand:#2563eb;--ok:#059669;--warn:#d97706;--err:#dc2626}
+  :root{
+    --bg:#ffffff; --paper:#f7f8fa; --line:#e1e5ec; --line-strong:#cdd3de;
+    --ink:#2a3342; --muted:#667085;
+    --brand:#2f6fa8; --brand-hover:#265d8f; --brand-soft:#eef4fa; --brand-line:#c9dcee;
+    --ok:#2e7d5b; --ok-soft:#eaf5ef;
+    --warn:#a8741a; --warn-soft:#fbf3e3;
+    --err:#b4413c; --err-soft:#fbeeed;
+    --plum:#6b5b95; --plum-soft:#f1eff7;
+    --radius:6px;
+    --serif:"Source Serif 4",Georgia,"Times New Roman",serif;
+    --sans:"Source Sans 3",system-ui,"Segoe UI",Roboto,sans-serif;
+  }
   *{box-sizing:border-box}
-  body{margin:0;font-family:system-ui,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
-  header{background:#1e293b;color:#fff;padding:12px 24px;display:flex;justify-content:space-between;
-         align-items:center;flex-wrap:wrap;gap:12px}
-  header a{color:#fff;text-decoration:none}
-  header h1{font-size:18px;margin:0}
-  nav{display:flex;gap:12px;flex-wrap:wrap;font-size:14px;align-items:center}
-  nav a{padding:4px 8px;border-radius:6px}
-  nav a:hover{background:rgba(255,255,255,.15)}
-  main{max-width:1100px;margin:24px auto;padding:0 16px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:18px;overflow-x:auto}
-  h2{margin:0 0 12px;font-size:20px}
-  h3{margin:18px 0 8px;font-size:16px}
-  table{width:100%;border-collapse:collapse;font-size:14px}
-  th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:middle}
-  th{background:#f1f5f9;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
-  .btn,button{background:var(--brand);color:#fff;border:0;padding:7px 12px;border-radius:6px;
-              font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
-  .btn.ghost{background:#e2e8f0;color:#1e293b}
-  .btn.danger{background:var(--err)}
-  .btn.ok{background:var(--ok)}
-  .btn.small{padding:4px 8px;font-size:12px}
-  .btn[disabled],button[disabled]{opacity:.5;cursor:not-allowed}
-  input,select{padding:8px;border:1px solid var(--line);border-radius:6px;font-size:14px;width:100%}
-  label{font-size:13px;font-weight:600;display:block;margin:10px 0 4px}
-  .flash{list-style:none;padding:0;margin:0 0 16px}
-  .flash li{padding:10px 12px;border-radius:8px;margin-bottom:8px;font-size:14px}
-  .flash.success{background:#dcfce7;color:#166534}
-  .flash.error{background:#fee2e2;color:#991b1b}
-  .flash.info{background:#dbeafe;color:#1e40af}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
-  .stat{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:14px}
-  .stat b{display:block;font-size:26px}
-  .stat span{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;font-family:var(--sans);background:var(--bg);color:var(--ink);font-size:15.5px;line-height:1.6}
+  a{color:var(--brand);text-decoration:none}
+  a:hover{text-decoration:underline}
+  :focus-visible{outline:3px solid #b9d3ec;outline-offset:2px}
+
+  /* ---------- masthead ---------- */
+  .topbar{background:#fff;border-top:4px solid var(--brand);border-bottom:1px solid var(--line);
+          position:sticky;top:0;z-index:20}
+  .topbar-inner{max-width:1160px;margin:0 auto;padding:0 24px;display:flex;align-items:center;
+                gap:32px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:12px;padding:12px 0;color:var(--ink)}
+  .brand:hover{text-decoration:none}
+  .brand-mark{width:38px;height:38px;border:1px solid var(--brand-line);background:var(--brand-soft);
+              border-radius:4px;display:grid;place-items:center;color:var(--brand)}
+  .brand-text{line-height:1.15}
+  .brand-text b{display:block;font-family:var(--serif);font-size:18px;font-weight:600}
+  .brand-text span{font-size:12.5px;color:var(--muted)}
+  nav{display:flex;gap:6px;flex-wrap:wrap;align-items:stretch;flex:1;align-self:stretch}
+  nav a{display:flex;align-items:center;padding:0 12px;color:var(--muted);font-weight:600;font-size:14.5px;
+        border-bottom:3px solid transparent;margin-bottom:-1px}
+  nav a:hover{color:var(--ink);text-decoration:none;border-bottom-color:var(--line-strong)}
+  nav a.active{color:var(--brand);border-bottom-color:var(--brand)}
+  .user-box{display:flex;align-items:center;gap:12px;margin-left:auto;padding:8px 0}
+  .user-meta{line-height:1.2;text-align:right}
+  .user-meta b{display:block;font-size:14px}
+  .user-meta span{font-size:12.5px;color:var(--muted);text-transform:capitalize}
+
+  /* ---------- layout ---------- */
+  main{max-width:1160px;margin:0 auto;padding:32px 24px 64px}
+  .page-head{margin-bottom:26px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+  .page-head h1{font-family:var(--serif);font-size:30px;line-height:1.2;margin:0 0 6px;font-weight:600}
+  .page-head p{margin:0;color:var(--muted);max-width:72ch}
+  .crumbs{font-size:13.5px;margin-bottom:12px;color:var(--muted)}
+  .card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:22px;margin-bottom:24px}
+  .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;
+             flex-wrap:wrap;margin-bottom:16px}
+  .card h2{margin:0;font-family:var(--serif);font-size:20px;font-weight:600}
+  .card-head p{margin:2px 0 0;color:var(--muted);font-size:14px}
+  h3{margin:24px 0 10px;font-family:var(--serif);font-size:17px;font-weight:600}
+  .table-wrap{overflow-x:auto}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px}
   .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
   .row form{margin:0}
-  .search{display:flex;gap:8px;margin-bottom:14px}
-  .muted{color:var(--muted);font-size:13px}
-  .tag{font-size:11px;padding:2px 8px;border-radius:999px;background:#e2e8f0;color:#334155;
-       text-transform:capitalize;white-space:nowrap}
-  .tag.waiting{background:#fef3c7;color:#92400e}
-  .tag.done,.tag.returned,.tag.fulfilled{background:#dcfce7;color:#166534}
-  .tag.borrowed{background:#dbeafe;color:#1e40af}
-  .tag.overdue,.tag.cancelled,.tag.error{background:#fee2e2;color:#991b1b}
-  .tag.pending{background:#e0e7ff;color:#3730a3}
-  .tag.ready{background:#fef3c7;color:#92400e}
-  .tag.expired{background:#fee2e2;color:#991b1b}
+  .muted{color:var(--muted);font-size:13.5px}
+
+  /* ---------- tables ---------- */
+  table{width:100%;border-collapse:collapse;font-size:14.5px}
+  th{text-align:left;padding:10px 14px;background:var(--paper);color:var(--muted);font-size:13px;
+     font-weight:700;border-top:1px solid var(--line);border-bottom:1px solid var(--line-strong);white-space:nowrap}
+  td{padding:13px 14px;border-bottom:1px solid var(--line);vertical-align:middle}
+  tbody tr:hover td{background:#fbfcfd}
+  tbody tr:last-child td{border-bottom:0}
+  td .muted{display:block}
+  td.empty{text-align:center;padding:36px 14px;color:var(--muted)}
+  td.empty b{display:block;color:var(--ink);font-family:var(--serif);font-size:16px;margin-bottom:2px}
+
+  /* ---------- buttons ---------- */
+  .btn,button{font-family:var(--sans);background:var(--brand);color:#fff;border:1px solid var(--brand);
+              padding:8px 18px;border-radius:var(--radius);font-size:14.5px;font-weight:600;cursor:pointer;
+              text-decoration:none;display:inline-flex;align-items:center;justify-content:center;
+              transition:background .15s,border-color .15s}
+  .btn:hover,button:hover{background:var(--brand-hover);border-color:var(--brand-hover);text-decoration:none}
+  .btn.ghost{background:#fff;color:var(--ink);border-color:var(--line-strong)}
+  .btn.ghost:hover{background:var(--paper);border-color:#b8c0cf}
+  .btn.ok{background:var(--ok);border-color:var(--ok)}
+  .btn.ok:hover{background:#266a4c;border-color:#266a4c}
+  .btn.danger{background:#fff;color:var(--err);border-color:#e3b9b6}
+  .btn.danger:hover{background:var(--err-soft);border-color:#d79b97}
+  .btn.small{padding:5px 12px;font-size:13.5px}
+  .btn.block{width:100%;padding:10px 16px}
+  .btn[disabled],button[disabled]{opacity:.45;cursor:not-allowed}
+
+  /* ---------- forms ---------- */
+  input,select{font-family:var(--sans);padding:9px 12px;border:1px solid var(--line-strong);
+               border-radius:var(--radius);font-size:15px;width:100%;background:#fff;color:var(--ink)}
+  input:focus,select:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px #d9e8f6}
+  label{font-size:14px;font-weight:600;display:block;margin:16px 0 5px}
+  .hint{font-size:13px;color:var(--muted);margin-top:4px}
+  .search{display:flex;gap:10px;flex-wrap:wrap}
+  .search input{flex:1;min-width:220px}
+  .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:2px 18px;align-items:end}
+
+  /* ---------- notices ---------- */
+  .flash{list-style:none;padding:0;margin:0 0 22px}
+  .flash li{display:flex;gap:12px;align-items:flex-start;padding:12px 16px;border-radius:var(--radius);
+            margin-bottom:8px;font-size:15px;border:1px solid var(--line);border-left-width:4px}
+  .flash li span.msg{flex:1}
+  .flash li button{background:transparent;border:0;color:inherit;padding:0 4px;font-size:20px;line-height:1;opacity:.55}
+  .flash li button:hover{background:transparent;opacity:1}
+  .flash .success{background:var(--ok-soft);color:#1f5a41;border-color:#cfe6da;border-left-color:var(--ok)}
+  .flash .error{background:var(--err-soft);color:#8a2f2b;border-color:#f0d3d1;border-left-color:var(--err)}
+  .flash .info{background:var(--brand-soft);color:#1f4d7a;border-color:var(--brand-line);border-left-color:var(--brand)}
+
+  /* ---------- status labels ---------- */
+  .tag{font-size:12.5px;font-weight:600;padding:2px 9px;border-radius:3px;background:var(--paper);
+       color:var(--muted);text-transform:capitalize;white-space:nowrap;display:inline-block;
+       border:1px solid var(--line)}
+  .tag.waiting,.tag.ready{background:var(--warn-soft);color:#7d5410;border-color:#efdcb6}
+  .tag.done,.tag.returned,.tag.fulfilled{background:var(--ok-soft);color:#1f5a41;border-color:#cfe6da}
+  .tag.borrowed{background:var(--brand-soft);color:#1f4d7a;border-color:var(--brand-line)}
+  .tag.overdue,.tag.cancelled,.tag.expired,.tag.error{background:var(--err-soft);color:#8a2f2b;border-color:#f0d3d1}
+  .tag.pending{background:var(--plum-soft);color:#4f4177;border-color:#dcd6ec}
+
+  /* ---------- summary figures ---------- */
+  .stat{border:1px solid var(--line);border-left:4px solid var(--brand);border-radius:var(--radius);
+        padding:14px 16px;background:#fff}
+  .stat b{display:block;font-family:var(--serif);font-size:28px;line-height:1.1;font-weight:600}
+  .stat span.lbl{font-size:13.5px;color:var(--muted)}
+  .stat.green{border-left-color:var(--ok)}.stat.amber{border-left-color:var(--warn)}
+  .stat.red{border-left-color:var(--err)}.stat.plum{border-left-color:var(--plum)}
+
+  /* ---------- filter tabs ---------- */
+  .seg{display:inline-flex;border:1px solid var(--line-strong);border-radius:var(--radius);overflow:hidden}
+  .seg a{padding:6px 16px;color:var(--muted);font-weight:600;font-size:14px;background:#fff;
+         border-right:1px solid var(--line-strong)}
+  .seg a:last-child{border-right:0}
+  .seg a:hover{text-decoration:none;background:var(--paper);color:var(--ink)}
+  .seg a.on{background:var(--brand-soft);color:var(--brand)}
+
+  /* ---------- catalogue ---------- */
+  .title-link{font-family:var(--serif);font-size:16.5px;font-weight:600;color:var(--ink)}
+  .title-link:hover{color:var(--brand)}
+  .meter{height:6px;background:var(--paper);border:1px solid var(--line);border-radius:3px;overflow:hidden;
+         margin-top:6px;min-width:110px}
+  .meter i{display:block;height:100%;background:var(--ok)}
+  .meter.low i{background:var(--warn)}
+  .meter.none i{background:var(--err)}
+
+  /* ---------- sign in / register ---------- */
+  .auth{max-width:920px;margin:20px auto 0;display:grid;grid-template-columns:1fr 1fr;
+        border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+  .auth-side{background:var(--brand-soft);padding:40px 34px;border-right:1px solid var(--brand-line)}
+  .auth-side h1{margin:0 0 12px;font-family:var(--serif);font-size:27px;line-height:1.25;font-weight:600}
+  .auth-side p{margin:0 0 20px;color:#44546b}
+  .auth-side dl{margin:0}
+  .auth-side dt{font-weight:700;font-size:14.5px;padding-top:12px;border-top:1px solid var(--brand-line)}
+  .auth-side dd{margin:2px 0 12px;color:#44546b;font-size:14px}
+  .auth-form{padding:40px 34px;background:#fff}
+  .auth-form h2{margin:0 0 4px;font-family:var(--serif);font-size:23px;font-weight:600}
+  .demo{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
+  .demo .row{margin-top:8px}
+  .auth.single{grid-template-columns:1fr;max-width:540px}
+
+  /* ---------- misc ---------- */
+  .callout{background:var(--paper);border:1px solid var(--line);border-left:4px solid var(--brand-line);
+           border-radius:var(--radius);padding:12px 16px;font-size:14.5px;color:#46546a}
+  .detail-meta{display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-top:6px;color:var(--muted)}
+  .error-page{text-align:center;padding:60px 20px}
+  .error-page .code{font-family:var(--serif);font-size:56px;font-weight:600;color:var(--brand);line-height:1}
+  footer{max-width:1160px;margin:0 auto;padding:16px 24px 32px;color:var(--muted);font-size:13.5px;
+         border-top:1px solid var(--line)}
+
+  @media (max-width:760px){
+    .auth{grid-template-columns:1fr}
+    .auth-side{padding:26px;border-right:0;border-bottom:1px solid var(--brand-line)}
+    .auth-form{padding:26px}
+    .page-head h1{font-size:25px}
+    .topbar-inner{gap:6px 16px}
+    nav{order:3;flex-basis:100%;overflow-x:auto;flex-wrap:nowrap}
+    nav a{padding:10px 12px;white-space:nowrap}
+    .user-box{margin-left:auto}
+    main{padding-top:24px}
+  }
+  @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
-<header>
-  <h1><a href="{{ url_for('home') }}">📚 Library Queue System</a></h1>
-  <nav>
+{% set ep = request.endpoint %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('home') }}">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5C4 4.7 4.7 4 5.5 4H11v15H5.5A1.5 1.5 0 0 0 4 20.5z"/><path d="M20 5.5c0-.8-.7-1.5-1.5-1.5H13v15h5.5a1.5 1.5 0 0 1 1.5 1.5z"/></svg>
+      </span>
+      <span class="brand-text"><b>Library Queue System</b><span>Book reservations and borrowing</span></span>
+    </a>
+    <nav aria-label="Main">
     {% if session.get('user_id') %}
-      <a href="{{ url_for('books') }}">Books</a>
-      <a href="{{ url_for('my_queue') }}">My Queue</a>
+      <a href="{{ url_for('books') }}" class="{{ 'active' if ep in ('books','book_detail') }}">Catalogue</a>
+      {% if session.get('role') == 'student' %}
+        <a href="{{ url_for('my_queue') }}" class="{{ 'active' if ep == 'my_queue' }}">My Queue</a>
+      {% endif %}
       {% if session.get('role') in ('librarian','admin') %}
-        <a href="{{ url_for('librarian_dashboard') }}">Librarian</a>
+        <a href="{{ url_for('librarian_dashboard') }}" class="{{ 'active' if ep == 'librarian_dashboard' }}">Service Desk</a>
       {% endif %}
       {% if session.get('role') == 'admin' %}
-        <a href="{{ url_for('admin_books') }}">Manage Books</a>
-        <a href="{{ url_for('admin_users') }}">Users</a>
+        <a href="{{ url_for('admin_books') }}" class="{{ 'active' if ep in ('admin_books','admin_book_edit') }}">Manage Books</a>
+        <a href="{{ url_for('admin_users') }}" class="{{ 'active' if ep == 'admin_users' }}">Users</a>
       {% endif %}
-      <span style="color:#cbd5e1">{{ session.get('full_name') }} ({{ session.get('role') }})</span>
-      <form method="post" action="{{ url_for('logout') }}" style="display:inline">
-        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-        <button class="btn small ghost">Logout</button>
-      </form>
     {% else %}
-      <a href="{{ url_for('login') }}">Login</a>
-      <a href="{{ url_for('register') }}">Register</a>
+      <a href="{{ url_for('login') }}" class="{{ 'active' if ep == 'login' }}">Sign in</a>
+      <a href="{{ url_for('register') }}" class="{{ 'active' if ep == 'register' }}">Register</a>
     {% endif %}
-  </nav>
+    </nav>
+    {% if session.get('user_id') %}
+    <div class="user-box">
+      <div class="user-meta"><b>{{ session.get('full_name') }}</b><span>{{ session.get('role') }}</span></div>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <button class="btn small ghost">Sign out</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
 </header>
 <main>
   {% with msgs = get_flashed_messages(with_categories=true) %}
     {% if msgs %}
-      <ul class="flash">
-        {% for category, msg in msgs %}<li class="{{ category }}">{{ msg }}</li>{% endfor %}
+      <ul class="flash" role="status">
+        {% for category, msg in msgs %}
+        <li class="{{ category }}">
+          <span class="msg">{{ msg }}</span>
+          <button type="button" aria-label="Dismiss" onclick="this.parentNode.remove()">&times;</button>
+        </li>
+        {% endfor %}
       </ul>
     {% endif %}
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
+<footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready.</footer>
+<script>
+  document.querySelectorAll('form[data-confirm]').forEach(function (f) {
+    f.addEventListener('submit', function (e) {
+      if (!window.confirm(f.getAttribute('data-confirm'))) e.preventDefault();
+    });
+  });
+</script>
+{% block scripts %}{% endblock %}
 </body>
 </html>
 """,
 
     "login.html": """
 {% extends "base.html" %}
+{% block title %}Sign in · Library Queue System{% endblock %}
 {% block content %}
-<div class="card" style="max-width:420px;margin:40px auto">
-  <h2>Login</h2>
-  <form method="post">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <label>Username</label><input name="username" autocomplete="username" required autofocus>
-    <label>Password</label><input type="password" name="password" autocomplete="current-password" required>
-    <div style="margin-top:16px"><button>Login</button></div>
-  </form>
-  <p class="muted">Demo accounts: admin/admin123 · librarian/lib123 · juan/student123 · ana/student123</p>
-  <p class="muted">No account yet? <a href="{{ url_for('register') }}">Register</a></p>
+<div class="auth">
+  <div class="auth-side">
+    <h1>Library queue and reservation service</h1>
+    <p>Reserve books, join the borrow or return queue and follow your place in line without waiting at the desk.</p>
+    <dl>
+      <dt>Reservations</dt>
+      <dd>A reserved copy is held for you for {{ hold_hours }} hours once it is ready.</dd>
+      <dt>Queue position</dt>
+      <dd>See where you stand and an estimate of the wait.</dd>
+      <dt>Fair service</dt>
+      <dd>Requests are served in the order they were made.</dd>
+    </dl>
+  </div>
+  <div class="auth-form">
+    <h2>Sign in</h2>
+    <p class="muted">Use your library account.</p>
+    <form method="post" id="login-form">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" type="password" name="password" autocomplete="current-password" required>
+      <div style="margin-top:22px"><button class="btn block">Sign in</button></div>
+    </form>
+    <p class="muted" style="margin-top:18px">New student? <a href="{{ url_for('register') }}">Create an account</a></p>
+    <div class="demo">
+      <span class="muted">Demonstration accounts. Select one to fill in the form.</span>
+      <div class="row">
+        <button type="button" class="btn small ghost chip" data-u="juan" data-p="student123">Student</button>
+        <button type="button" class="btn small ghost chip" data-u="librarian" data-p="lib123">Librarian</button>
+        <button type="button" class="btn small ghost chip" data-u="admin" data-p="admin123">Administrator</button>
+      </div>
+    </div>
+  </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script>
+  document.querySelectorAll('.chip').forEach(function (c) {
+    c.addEventListener('click', function () {
+      document.getElementById('username').value = c.dataset.u;
+      document.getElementById('password').value = c.dataset.p;
+      document.getElementById('password').focus();
+    });
+  });
+</script>
 {% endblock %}
 """,
 
     "register.html": """
 {% extends "base.html" %}
+{% block title %}Register · Library Queue System{% endblock %}
 {% block content %}
-<div class="card" style="max-width:480px;margin:40px auto">
-  <h2>Create a Student Account</h2>
-  <form method="post">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <label>Full name *</label><input name="full_name" maxlength="100" required>
-    <label>Username *</label><input name="username" minlength="3" maxlength="30" pattern="[A-Za-z]{3,30}" title="Use 3–30 letters only; no numbers or symbols." required>
-    <label>Password *</label><input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required>
-    <label>Student ID</label><input name="student_id" maxlength="30" placeholder="e.g. 2021-00123">
-    <label>Email</label><input type="email" name="email" maxlength="254">
-    <div style="margin-top:16px"><button>Register</button></div>
-  </form>
-  <p class="muted">Already registered? <a href="{{ url_for('login') }}">Log in</a></p>
+<div class="auth single">
+  <div class="auth-form">
+    <h2>Student registration</h2>
+    <p class="muted">Fields marked * are required.</p>
+    <form method="post">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <label for="full_name">Full name *</label>
+      <input id="full_name" name="full_name" maxlength="100" required autofocus>
+      <label for="username">Username *</label>
+      <input id="username" name="username" minlength="3" maxlength="30" pattern="[A-Za-z]{3,30}" title="Use 3–30 letters only; no numbers or symbols." required>
+      <div class="hint">3–30 letters only. No numbers, spaces or symbols.</div>
+      <label for="password">Password *</label>
+      <input id="password" type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required>
+      <div class="hint">At least 8 characters.</div>
+      <label for="student_id">Student ID</label>
+      <input id="student_id" name="student_id" maxlength="30" placeholder="e.g. 2021-00123">
+      <label for="email">University email</label>
+      <input id="email" type="email" name="email" maxlength="254" placeholder="name@university.edu">
+      <div style="margin-top:22px"><button class="btn block">Create account</button></div>
+    </form>
+    <p class="muted" style="margin-top:18px">Already registered? <a href="{{ url_for('login') }}">Sign in</a></p>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "books.html": """
 {% extends "base.html" %}
+{% block title %}Catalogue · Library Queue System{% endblock %}
 {% block content %}
+<div class="page-head">
+  <h1>Library catalogue</h1>
+  <p>Search by title, author, ISBN or category. Open a record to reserve a book or join its borrow queue.</p>
+</div>
 <div class="card">
-  <h2>Search Books</h2>
-  <form class="search" method="get">
-    <input name="q" value="{{ q or '' }}" maxlength="100"
-           placeholder="Search by title, author, ISBN or category">
-    <button>Search</button>
+  <form class="search" method="get" role="search">
+    <input name="q" value="{{ q or '' }}" maxlength="100" aria-label="Search the catalogue"
+           placeholder="Title, author, ISBN or category">
+    <button class="btn">Search</button>
+    {% if q %}<a class="btn ghost" href="{{ url_for('books') }}">Clear</a>{% endif %}
   </form>
+  <p class="muted" style="margin:14px 0 4px">
+    {% if q %}{{ books|length }} result(s) for “{{ q }}”.{% else %}{{ books|length }} title(s) in the catalogue.{% endif %}
+  </p>
+  <div class="table-wrap">
   <table>
-    <thead>
-      <tr><th>Title</th><th>Author</th><th>Category</th><th>ISBN</th>
-          <th>Availability</th><th>Active holds</th><th></th></tr>
-    </thead>
+    <thead><tr><th>Title</th><th>Category</th><th>ISBN</th><th>Availability</th><th>Holds</th><th></th></tr></thead>
     <tbody>
       {% for b in books %}
+      {% set pct = ((b.available_copies / b.total_copies) * 100)|round|int %}
       <tr>
-        <td><a href="{{ url_for('book_detail', book_id=b.id) }}">{{ b.title }}</a></td>
-        <td>{{ b.author }}</td>
+        <td><a class="title-link" href="{{ url_for('book_detail', book_id=b.id) }}">{{ b.title }}</a>
+            <span class="muted">{{ b.author }}</span></td>
         <td>{{ b.category or '—' }}</td>
         <td class="muted">{{ b.isbn or '—' }}</td>
-        <td>
-          {% if b.available_copies > 0 %}
-            <span class="tag done">{{ b.available_copies }} / {{ b.total_copies }} available</span>
-          {% else %}
-            <span class="tag cancelled">All copies out</span>
-          {% endif %}
+        <td style="min-width:160px">
+          {% if b.available_copies > 0 %}{{ b.available_copies }} of {{ b.total_copies }} available{% else %}All copies on loan{% endif %}
+          <div class="meter {{ 'none' if b.available_copies == 0 else ('low' if pct < 35) }}"><i style="width:{{ pct }}%"></i></div>
         </td>
         <td>{{ b.pending_reservations }}</td>
-        <td><a class="btn small ghost" href="{{ url_for('book_detail', book_id=b.id) }}">View</a></td>
+        <td><a class="btn small ghost" href="{{ url_for('book_detail', book_id=b.id) }}">View record</a></td>
       </tr>
       {% else %}
-      <tr><td colspan="7" class="muted">No books matched your search.</td></tr>
+      <tr><td colspan="6" class="empty"><b>No matching titles</b>Try a shorter keyword or check the spelling.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "book_detail.html": """
 {% extends "base.html" %}
+{% block title %}{{ book.title }} · Library Queue System{% endblock %}
 {% block content %}
-<div class="card">
-  <h2>{{ book.title }}</h2>
-  <p class="muted">{{ book.author }} · {{ book.category or 'Uncategorised' }}
-     · ISBN {{ book.isbn or '—' }}</p>
+<div class="crumbs"><a href="{{ url_for('books') }}">Catalogue</a> / {{ book.title }}</div>
+<div class="page-head">
+  <h1>{{ book.title }}</h1>
+  <div class="detail-meta">
+    <span>{{ book.author }}</span>
+    {% if book.category %}<span>{{ book.category }}</span>{% endif %}
+    <span>ISBN {{ book.isbn or 'not listed' }}</span>
+  </div>
+</div>
 
+<div class="card">
   <div class="grid">
-    <div class="stat"><b>{{ book.available_copies }}/{{ book.total_copies }}</b>
-      <span>Copies available</span></div>
-    <div class="stat"><b>{{ pending_reservations }}</b><span>Active holds</span></div>
-    <div class="stat"><b>{{ queue_len }}</b><span>In borrow queue</span></div>
+    <div class="stat {{ 'green' if book.available_copies > 0 else 'red' }}"><b>{{ book.available_copies }} / {{ book.total_copies }}</b><span class="lbl">Copies available</span></div>
+    <div class="stat plum"><b>{{ pending_reservations }}</b><span class="lbl">Active holds</span></div>
+    <div class="stat amber"><b>{{ queue_len }}</b><span class="lbl">In borrow queue</span></div>
   </div>
 
   {% if session.get('role') == 'student' %}
-  <div class="row" style="margin-top:18px">
+  <h3>Request this book</h3>
+  <div class="row">
     <form method="post" action="{{ url_for('reserve', book_id=book.id) }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <button class="btn">Reserve this book</button>
     </form>
     <form method="post" action="{{ url_for('queue_join') }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="action" value="borrow">
       <input type="hidden" name="book_id" value="{{ book.id }}">
-      <button class="btn ok">Join borrow queue</button>
+      <button class="btn ghost">Join borrow queue</button>
     </form>
     <a class="btn ghost" href="{{ url_for('books') }}">Back to catalogue</a>
   </div>
-  <p class="muted">A reservation asks the librarian to hold a copy for you.
-     Joining the borrow queue places you in line for the next available copy.
-     Reservations are served before ordinary borrowing.</p>
+  <div class="callout" style="margin-top:16px">
+    <b>Reserve</b> asks the library to hold a copy for you at the desk for {{ hold_hours }} hours once one is free.
+    <b>Join borrow queue</b> places you in line for the next copy when you are at the library.
+    Reservations are served before ordinary borrowing.
+  </div>
   {% endif %}
+</div>
 
-  <h3>Borrow queue for this book</h3>
+<div class="card">
+  <div class="card-head">
+    <div><h2>Borrow queue for this book</h2>
+    <p>Students waiting for a copy, in order.</p></div>
+  </div>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>#</th><th>Student</th><th>Joined</th></tr></thead>
+    <thead><tr><th style="width:80px">Place</th><th>Student</th><th>Joined</th></tr></thead>
     <tbody>
       {% for q in queue %}
-      <tr><td>{{ loop.index }}</td><td>{{ q.full_name }}</td>
-          <td class="muted">{{ q.created_at }}</td></tr>
+      <tr><td><b>{{ loop.index }}</b></td><td>{{ q.full_name }}</td>
+          <td class="muted">{{ q.created_at.replace('T', ' ') }}</td></tr>
       {% else %}
-      <tr><td colspan="3" class="muted">Nobody is waiting for this book.</td></tr>
+      <tr><td colspan="3" class="empty"><b>No one is waiting</b>This book has no borrow queue at the moment.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "my_queue.html": """
 {% extends "base.html" %}
+{% block title %}My Queue · Library Queue System{% endblock %}
 {% block content %}
+<div class="page-head">
+  <h1>My Queue</h1>
+  <p>Your place in line, your reservations and the books you currently have on loan.</p>
+</div>
+
 <div class="card">
-  <h2>My Position in the Queue</h2>
-  <p class="muted">{{ queue_len }} student(s) currently waiting. Borrow requests use a separate first-come-first-served queue for each book. Return requests use one first-come-first-served queue. Reservations take priority over ordinary borrowing for the same book.</p>
+  <div class="card-head">
+    <div><h2>Current queue requests</h2>
+    <p>{{ queue_len }} student(s) are waiting in total. Each book has its own borrow line; all returns share one line.</p></div>
+    <a class="btn small ghost" href="{{ url_for('books') }}">Browse catalogue</a>
+  </div>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>Position</th><th>Action</th><th>Book</th><th>Joined</th><th></th></tr></thead>
+    <thead><tr><th>Position</th><th>Request</th><th>Book</th><th>Joined</th><th></th></tr></thead>
     <tbody>
       {% for e in my_entries %}
       <tr>
-        <td><b>#{{ e.position }}</b><div class="muted">{{ "per book" if e.action == "borrow" else "returns" }}</div><div class="muted">ETA {{ e.eta }}</div></td>
+        <td><b style="font-family:var(--serif);font-size:20px">{{ e.position }}</b>
+            <span class="muted">{{ 'in this book’s line' if e.action == 'borrow' else 'in the return line' }} · est. wait {{ e.eta }}</span></td>
         <td><span class="tag {{ 'borrowed' if e.action == 'borrow' else 'returned' }}">{{ e.action }}</span></td>
-        <td>{{ e.title or '—' }}</td>
-        <td class="muted">{{ e.created_at }}</td>
+        <td>{{ e.title or '—' }}<span class="muted">{{ e.waiting_reason }}</span></td>
+        <td class="muted">{{ e.created_at.replace('T', ' ') }}</td>
         <td>
-          <form method="post" action="{{ url_for('queue_cancel', entry_id=e.id) }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+          <form method="post" action="{{ url_for('queue_cancel', entry_id=e.id) }}"
+                data-confirm="Leave this queue? You will lose your place.">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <button class="btn small danger">Leave queue</button>
           </form>
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="muted">You are not in the queue right now.</td></tr>
+      <tr><td colspan="5" class="empty"><b>You are not in any queue</b>Open a catalogue record to reserve a book or join its borrow queue.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 
 <div class="card">
-  <h2>My Reservations</h2>
+  <div class="card-head"><div><h2>Reservations</h2>
+    <p>Collect a book marked “ready” from the desk before its deadline.</p></div></div>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>Book</th><th>Author</th><th>Placed</th><th>Status / pickup deadline</th></tr></thead>
+    <thead><tr><th>Book</th><th>Placed</th><th>Status</th></tr></thead>
     <tbody>
       {% for r in reservations %}
       <tr>
-        <td>{{ r.title }}</td>
-        <td>{{ r.author }}</td>
-        <td class="muted">{{ r.created_at }}</td>
-        <td><span class="tag {{ r.status }}">{{ r.status }}</span>{% if r.expires_at and r.status == 'ready' %}<div class="muted">Pickup by {{ r.expires_at }}</div>{% endif %}</td>
+        <td>{{ r.title }}<span class="muted">{{ r.author }}</span></td>
+        <td class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td><span class="tag {{ r.status }}">{{ r.status }}</span>
+            {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
       </tr>
       {% else %}
-      <tr><td colspan="4" class="muted">You have no reservations.</td></tr>
+      <tr><td colspan="3" class="empty"><b>No reservations</b>Reservations you place will appear here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 
 <div class="card">
-  <h2>My Borrowed Books</h2>
+  <div class="card-head"><div><h2>Loans</h2>
+    <p>To return a book, join the return queue and bring it to the desk.</p></div></div>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Status</th><th>Queue</th></tr></thead>
+    <thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Status</th><th></th></tr></thead>
     <tbody>
       {% for t in transactions %}
       <tr>
@@ -1581,7 +1833,7 @@ TEMPLATES = {
         <td>
           {% if t.status in ('borrowed', 'overdue') %}
           <form method="post" action="{{ url_for('queue_join') }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="action" value="return">
             <input type="hidden" name="transaction_id" value="{{ t.id }}">
             <button class="btn small">Join return queue</button>
@@ -1592,111 +1844,119 @@ TEMPLATES = {
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="muted">You have not borrowed any books yet.</td></tr>
+      <tr><td colspan="5" class="empty"><b>No loans yet</b>Books you borrow will be listed here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "librarian.html": """
 {% extends "base.html" %}
+{% block title %}Service Desk · Library Queue System{% endblock %}
 {% block head %}<meta http-equiv="refresh" content="{{ refresh_seconds }}">{% endblock %}
 {% block content %}
-<div class="card">
-  <h2>Library Overview</h2>
-  <div class="grid">
-    <div class="stat"><b>{{ stats.titles }}</b><span>Titles</span></div>
-    <div class="stat"><b>{{ stats.available }}</b><span>Copies on shelf</span></div>
-    <div class="stat"><b>{{ stats.borrowed }}</b><span>Books on loan</span></div>
-    <div class="stat"><b>{{ stats.overdue }}</b><span>Overdue</span></div>
-    <div class="stat"><b>{{ stats.waiting }}</b><span>In queue</span></div>
-    <div class="stat"><b>{{ stats.reservations }}</b><span>Active reservations</span></div>
-  </div>
+<div class="page-head">
+  <h1>Service desk</h1>
+  <p>Live view of the queue, reservations and loans. This page refreshes every {{ refresh_seconds }} seconds.</p>
+</div>
+
+<div class="grid" style="margin-bottom:24px">
+  <div class="stat"><b>{{ stats.titles }}</b><span class="lbl">Titles</span></div>
+  <div class="stat green"><b>{{ stats.available }}</b><span class="lbl">Copies on shelf</span></div>
+  <div class="stat plum"><b>{{ stats.borrowed }}</b><span class="lbl">Books on loan</span></div>
+  <div class="stat {{ 'red' if stats.overdue else 'green' }}"><b>{{ stats.overdue }}</b><span class="lbl">Overdue</span></div>
+  <div class="stat amber"><b>{{ stats.waiting }}</b><span class="lbl">Waiting in queue</span></div>
+  <div class="stat"><b>{{ stats.reservations }}</b><span class="lbl">Active reservations</span></div>
 </div>
 
 <div class="card">
-  <h2>Queue Monitor</h2>
-  <p class="muted">Queue updates every {{ refresh_seconds }} seconds. ETA is an estimate only.</p>
-  <div class="row" style="margin:10px 0">
-    <a class="btn small {{ 'ok' if queue_filter == 'all' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='all') }}">All</a>
-    <a class="btn small {{ 'ok' if queue_filter == 'borrow' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='borrow') }}">Borrow</a>
-    <a class="btn small {{ 'ok' if queue_filter == 'return' else 'ghost' }}" href="{{ url_for('librarian_dashboard', filter='return') }}">Return</a>
+  <div class="card-head">
+    <div><h2>Queue monitor</h2>
+    <p>Serve the oldest request first. Wait times are estimates.</p></div>
+    <div class="seg" aria-label="Filter queue">
+      <a class="{{ 'on' if queue_filter == 'all' }}" href="{{ url_for('librarian_dashboard', filter='all') }}">All</a>
+      <a class="{{ 'on' if queue_filter == 'borrow' }}" href="{{ url_for('librarian_dashboard', filter='borrow') }}">Borrow</a>
+      <a class="{{ 'on' if queue_filter == 'return' }}" href="{{ url_for('librarian_dashboard', filter='return') }}">Return</a>
+    </div>
   </div>
+  <div class="table-wrap">
   <table>
-    <thead>
-      <tr><th>#</th><th>Student</th><th>Action</th><th>Book</th>
-          <th>Waiting</th><th>Est. wait</th><th></th></tr>
-    </thead>
+    <thead><tr><th>Place</th><th>Student</th><th>Request</th><th>Book</th><th>Waiting</th><th>Note</th><th></th></tr></thead>
     <tbody>
       {% for q in queue %}
       <tr>
-        <td><b>#{{ q.position }}</b><div class="muted">{{ "per book" if q.action == "borrow" else "returns" }}</div></td>
-        <td>{{ q.full_name }}<div class="muted">{{ q.student_id or '—' }}</div></td>
-        <td><span class="tag {{ 'borrowed' if q.action == 'borrow' else 'returned' }}">
-            {{ q.action }}</span></td>
+        <td><b style="font-family:var(--serif);font-size:18px">{{ q.position }}</b><span class="muted">{{ 'per book' if q.action == 'borrow' else 'returns' }}</span></td>
+        <td>{{ q.full_name }}<span class="muted">{{ q.student_id or 'No student ID' }}</span></td>
+        <td><span class="tag {{ 'borrowed' if q.action == 'borrow' else 'returned' }}">{{ q.action }}</span></td>
         <td>{{ q.title or '—' }}</td>
-        <td class="muted">{{ q.waiting_for }}</td>
-        <td class="muted">{{ q.eta }}<div>{{ q.waiting_reason }}</div></td>
+        <td>{{ q.waiting_for }}<span class="muted">est. {{ q.eta }}</span></td>
+        <td class="muted" style="max-width:200px">{{ q.waiting_reason }}</td>
         <td>
           <div class="row">
             <form method="post" action="{{ url_for('serve_queue', entry_id=q.id) }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
               <button class="btn small ok">Serve</button>
             </form>
-            <form method="post" action="{{ url_for('queue_cancel', entry_id=q.id) }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-              <button class="btn small danger">Cancel</button>
+            <form method="post" action="{{ url_for('queue_cancel', entry_id=q.id) }}"
+                  data-confirm="Remove this student from the queue?">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Remove</button>
             </form>
           </div>
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="7" class="muted">The queue is empty. 🎉</td></tr>
+      <tr><td colspan="7" class="empty"><b>The queue is empty</b>No one is waiting at the moment.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 
 <div class="card">
-  <h2>Active Reservations (waiting / ready for pickup)</h2>
+  <div class="card-head"><div><h2>Reservations</h2>
+    <p>Books marked “ready” are on hold at the desk. Issue them when the student arrives.</p></div></div>
+  <div class="table-wrap">
   <table>
     <thead><tr><th>Student</th><th>Book</th><th>Placed</th><th>Status</th><th></th></tr></thead>
     <tbody>
       {% for r in reservations %}
       <tr>
-        <td>{{ r.full_name }}<div class="muted">{{ r.student_id or '—' }}</div></td>
+        <td>{{ r.full_name }}<span class="muted">{{ r.student_id or 'No student ID' }}</span></td>
         <td>{{ r.title }}</td>
-        <td class="muted">{{ r.created_at }}</td>
-        <td><span class="tag {{ r.status }}">{{ r.status }}</span>{% if r.expires_at and r.status == 'ready' %}<div class="muted">Pickup by {{ r.expires_at }}</div>{% endif %}</td>
+        <td class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td><span class="tag {{ r.status }}">{{ r.status }}</span>
+            {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
         <td>
           <div class="row">
-            <form method="post"
-                  action="{{ url_for('handle_reservation', res_id=r.id, decision='fulfill') }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-              <button class="btn small ok" {{ "disabled" if r.status != "ready" }}>Fulfil &amp; issue</button>
+            <form method="post" action="{{ url_for('handle_reservation', res_id=r.id, decision='fulfill') }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok" {{ 'disabled' if r.status != 'ready' }}>Issue book</button>
             </form>
-            <form method="post"
-                  action="{{ url_for('handle_reservation', res_id=r.id, decision='cancel') }}">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <form method="post" action="{{ url_for('handle_reservation', res_id=r.id, decision='cancel') }}"
+                  data-confirm="Cancel this reservation?">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
               <button class="btn small danger">Cancel</button>
             </form>
           </div>
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="muted">No active reservations.</td></tr>
+      <tr><td colspan="5" class="empty"><b>No active reservations</b>New reservations will appear here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 
 <div class="card">
-  <h2>Recent Transactions</h2>
+  <div class="card-head"><div><h2>Recent transactions</h2><p>The latest 15 loans.</p></div></div>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>Student</th><th>Book</th><th>Borrowed</th><th>Due</th>
-               <th>Returned</th><th>Status</th></tr></thead>
+    <thead><tr><th>Student</th><th>Book</th><th>Borrowed</th><th>Due</th><th>Returned</th><th>Status</th></tr></thead>
     <tbody>
       {% for t in recent %}
       <tr>
@@ -1708,119 +1968,135 @@ TEMPLATES = {
         <td><span class="tag {{ t.status }}">{{ t.status }}</span></td>
       </tr>
       {% else %}
-      <tr><td colspan="6" class="muted">No transactions yet.</td></tr>
+      <tr><td colspan="6" class="empty"><b>No transactions yet</b>Loans will be recorded here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "admin_books.html": """
 {% extends "base.html" %}
+{% block title %}Manage books · Library Queue System{% endblock %}
 {% block content %}
+<div class="page-head">
+  <h1>Manage books</h1>
+  <p>Add new titles and keep the inventory up to date.</p>
+</div>
+
 <div class="card">
-  <h2>Add a Book</h2>
+  <div class="card-head"><div><h2>Add a book</h2><p>Title and author are required.</p></div></div>
   <form method="post">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <div class="grid">
-      <div><label>Title *</label><input name="title" maxlength="200" value="{{ form.get('title') or '' }}" required></div>
-      <div><label>Author *</label><input name="author" maxlength="200" value="{{ form.get('author') or '' }}" required></div>
-      <div><label>ISBN</label><input name="isbn" maxlength="32" value="{{ form.get('isbn') or '' }}"></div>
-      <div><label>Category</label><input name="category" maxlength="100" value="{{ form.get('category') or '' }}"></div>
-      <div><label>Copies</label>
-        <input type="number" name="total_copies" value="{{ form.get('total_copies') or 1 }}" min="1" max="10000"></div>
-      <div style="display:flex;align-items:flex-end"><button class="btn">Add book</button></div>
+    <div class="form-grid">
+      <div><label for="title">Title *</label><input id="title" name="title" maxlength="200" value="{{ form.get('title') or '' }}" required></div>
+      <div><label for="author">Author *</label><input id="author" name="author" maxlength="200" value="{{ form.get('author') or '' }}" required></div>
+      <div><label for="isbn">ISBN</label><input id="isbn" name="isbn" maxlength="32" value="{{ form.get('isbn') or '' }}"></div>
+      <div><label for="category">Category</label><input id="category" name="category" maxlength="100" value="{{ form.get('category') or '' }}"></div>
+      <div><label for="copies">Copies</label>
+        <input id="copies" type="number" name="total_copies" value="{{ form.get('total_copies') or 1 }}" min="1" max="10000"></div>
+      <div><button class="btn block">Add book</button></div>
     </div>
   </form>
 </div>
 
 <div class="card">
-  <h2>Book Inventory</h2>
+  <div class="card-head"><div><h2>Inventory</h2><p>{{ books|length }} title(s) in the library.</p></div></div>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>Title</th><th>Author</th><th>Category</th><th>ISBN</th>
-               <th>Available</th><th></th></tr></thead>
+    <thead><tr><th>Title</th><th>Category</th><th>ISBN</th><th>Available</th><th></th></tr></thead>
     <tbody>
       {% for b in books %}
       <tr>
-        <td>{{ b.title }}</td>
-        <td>{{ b.author }}</td>
+        <td><b>{{ b.title }}</b><span class="muted">{{ b.author }}</span></td>
         <td>{{ b.category or '—' }}</td>
         <td class="muted">{{ b.isbn or '—' }}</td>
-        <td>{{ b.available_copies }} / {{ b.total_copies }}</td>
+        <td><span class="tag {{ 'done' if b.available_copies > 0 else 'cancelled' }}">{{ b.available_copies }} / {{ b.total_copies }}</span></td>
         <td>
           <div class="row">
-            <a class="btn small ghost"
-               href="{{ url_for('admin_book_edit', book_id=b.id) }}">Edit</a>
+            <a class="btn small ghost" href="{{ url_for('admin_book_edit', book_id=b.id) }}">Edit</a>
             <form method="post" action="{{ url_for('admin_book_delete', book_id=b.id) }}"
-                  onsubmit="return confirm('Delete this book?');">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                  data-confirm="Delete “{{ b.title }}”? This cannot be undone.">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
               <button class="btn small danger">Delete</button>
             </form>
           </div>
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="6" class="muted">The inventory is empty.</td></tr>
+      <tr><td colspan="5" class="empty"><b>The inventory is empty</b>Add the first title using the form above.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "book_form.html": """
 {% extends "base.html" %}
+{% block title %}Edit book · Library Queue System{% endblock %}
 {% block content %}
-<div class="card" style="max-width:600px">
-  <h2>Edit Book</h2>
+<div class="crumbs"><a href="{{ url_for('admin_books') }}">Manage books</a> / Edit</div>
+<div class="page-head"><h1>Edit book</h1><p>Update the record for “{{ book.title }}”.</p></div>
+<div class="card" style="max-width:640px">
   <form method="post">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <label>Title *</label><input name="title" maxlength="200" value="{{ form.title or '' }}" required>
-    <label>Author *</label><input name="author" maxlength="200" value="{{ form.author or '' }}" required>
-    <label>ISBN</label><input name="isbn" maxlength="32" value="{{ form.isbn or '' }}">
-    <label>Category</label><input name="category" maxlength="100" value="{{ form.category or '' }}">
-    <label>Total copies</label>
-    <input type="number" name="total_copies" min="1" max="10000" value="{{ form.total_copies or book.total_copies }}">
-    <div style="margin-top:16px" class="row">
+    <label for="title" style="margin-top:0">Title *</label>
+    <input id="title" name="title" maxlength="200" value="{{ form.title or '' }}" required>
+    <label for="author">Author *</label>
+    <input id="author" name="author" maxlength="200" value="{{ form.author or '' }}" required>
+    <label for="isbn">ISBN</label>
+    <input id="isbn" name="isbn" maxlength="32" value="{{ form.isbn or '' }}">
+    <label for="category">Category</label>
+    <input id="category" name="category" maxlength="100" value="{{ form.category or '' }}">
+    <label for="copies">Total copies</label>
+    <input id="copies" type="number" name="total_copies" min="1" max="10000" value="{{ form.total_copies or book.total_copies }}">
+    <div class="hint">{{ unavailable }} copy(ies) are on loan or on hold, so the total cannot go below that.</div>
+    <div class="row" style="margin-top:24px">
       <button class="btn">Save changes</button>
       <a class="btn ghost" href="{{ url_for('admin_books') }}">Cancel</a>
     </div>
   </form>
-  <p class="muted">Copies currently unavailable (on loan or held): {{ unavailable }}</p>
 </div>
 {% endblock %}
 """,
 
     "admin_users.html": """
 {% extends "base.html" %}
+{% block title %}Users · Library Queue System{% endblock %}
 {% block content %}
+<div class="page-head">
+  <h1>Users</h1>
+  <p>Set the role for each account. You cannot change your own role.</p>
+</div>
 <div class="card">
-  <h2>Users</h2>
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>Name</th><th>Username</th><th>Student ID</th><th>Email</th>
-               <th>On loan</th><th>Role</th></tr></thead>
+    <thead><tr><th>Name</th><th>Student ID</th><th>Email</th><th>On loan</th><th>Role</th></tr></thead>
     <tbody>
       {% for u in users %}
       <tr>
-        <td>{{ u.full_name }}</td>
-        <td class="muted">{{ u.username }}</td>
+        <td><b>{{ u.full_name }}</b>{% if u.id == session.get('user_id') %} <span class="tag">You</span>{% endif %}
+            <span class="muted">{{ u.username }}</span></td>
         <td class="muted">{{ u.student_id or '—' }}</td>
         <td class="muted">{{ u.email or '—' }}</td>
         <td>{{ u.on_loan }}</td>
         <td>
           {% if u.id == session.get('user_id') %}
-            <span class="tag">{{ u.role }}</span>
+            <span class="tag pending">{{ u.role }}</span>
           {% else %}
             <form method="post" class="row">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
               <input type="hidden" name="user_id" value="{{ u.id }}">
-              <select name="role" style="width:auto">
+              <select name="role" style="width:auto" aria-label="Role for {{ u.full_name }}">
                 {% for role in ['student', 'librarian', 'admin'] %}
-                <option value="{{ role }}" {{ 'selected' if u.role == role }}>{{ role }}</option>
+                <option value="{{ role }}" {{ 'selected' if u.role == role }}>{{ role|capitalize }}</option>
                 {% endfor %}
               </select>
-              <button class="btn small">Update</button>
+              <button class="btn small">Save</button>
             </form>
           {% endif %}
         </td>
@@ -1828,17 +2104,20 @@ TEMPLATES = {
       {% endfor %}
     </tbody>
   </table>
+  </div>
 </div>
 {% endblock %}
 """,
 
     "error.html": """
 {% extends "base.html" %}
+{% block title %}{{ code }} · Library Queue System{% endblock %}
 {% block content %}
-<div class="card" style="text-align:center;padding:48px">
-  <h2>{{ code }}</h2>
-  <p class="muted">{{ message }}</p>
-  <a class="btn" href="{{ url_for('home') }}">Back to home</a>
+<div class="card error-page">
+  <div class="code">{{ code }}</div>
+  <h2 style="margin:12px 0 6px">{{ 'Page not found' if code == 404 else 'Unable to complete the request' }}</h2>
+  <p class="muted" style="font-size:15px;margin-bottom:20px">{{ message }}</p>
+  <a class="btn" href="{{ url_for('home') }}">Return to home</a>
 </div>
 {% endblock %}
 """,

@@ -1477,16 +1477,78 @@ TEMPLATES = {
   footer{max-width:1160px;margin:0 auto;padding:16px 24px 32px;color:var(--muted);font-size:13.5px;
          border-top:1px solid var(--line)}
 
+  /* ================= MOBILE ================= */
   @media (max-width:760px){
-    .auth{grid-template-columns:1fr}
-    .auth-side{padding:26px;border-right:0;border-bottom:1px solid var(--brand-line)}
-    .auth-form{padding:26px}
+    body{font-size:16px}
+    .topbar{position:static}
+    .topbar-inner{padding:0 16px;gap:2px 12px}
+    .brand{padding:10px 0}
+    .brand-text b{font-size:17px}
+    .brand-text span{display:none}
+    .brand-mark{width:34px;height:34px}
+    .user-box{margin-left:auto;padding:6px 0}
+    .user-meta b{font-size:13.5px}
+    nav{order:3;flex-basis:100%;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;
+        margin:0 -16px;padding:0 8px;border-top:1px solid var(--line)}
+    nav a{padding:13px 12px;white-space:nowrap;margin-bottom:0}
+    main{padding:20px 16px 48px}
+    .page-head{margin-bottom:18px;padding-bottom:12px}
     .page-head h1{font-size:25px}
-    .topbar-inner{gap:6px 16px}
-    nav{order:3;flex-basis:100%;overflow-x:auto;flex-wrap:nowrap}
-    nav a{padding:10px 12px;white-space:nowrap}
-    .user-box{margin-left:auto}
-    main{padding-top:24px}
+    .card{padding:16px;margin-bottom:18px}
+    .card-head{flex-direction:column;align-items:stretch;gap:10px}
+    .card-head .btn,.card-head .seg{align-self:flex-start}
+    .grid{grid-template-columns:repeat(2,1fr);gap:12px}
+    .stat{padding:12px}
+    .stat b{font-size:24px}
+    .form-grid{grid-template-columns:1fr}
+
+    /* touch-friendly controls (16px inputs also stop iOS zoom-on-focus) */
+    input,select{font-size:16px;min-height:46px}
+    .btn,button{min-height:44px}
+    .btn.small{min-height:40px;padding:8px 14px}
+    .search input{flex:1 1 100%}
+    .search .btn,.search button{flex:1}
+    .seg{display:flex;width:100%}
+    .card-head .seg{align-self:stretch}
+    .seg a{flex:1;text-align:center;padding:10px 8px}
+    .actions>form,.actions>a{flex:1 1 100%}
+    .actions .btn,.actions button{width:100%}
+    .flash li{padding:12px}
+
+    /* tables become stacked cards, one per record */
+    .table-wrap{overflow:visible}
+    table,tbody,tr,td{display:block;width:100%}
+    thead{position:absolute;left:-9999px;top:-9999px}
+    tbody tr{border:1px solid var(--line);border-radius:var(--radius);margin-bottom:12px;overflow:hidden;background:#fff}
+    tbody tr:hover td{background:transparent}
+    td{position:relative;padding:10px 14px 10px 42%;min-height:44px;border-bottom:1px solid var(--line);
+       text-align:left;word-break:break-word}
+    td{max-width:none!important}
+    td:last-child{border-bottom:0}
+    td::before{content:attr(data-label);position:absolute;left:14px;top:10px;width:34%;
+               font-size:13px;font-weight:700;color:var(--muted);line-height:1.5}
+    td[data-label=""],td.primary,td.empty{padding-left:14px}
+    td[data-label=""]::before,td.primary::before,td.empty::before{display:none}
+    td.primary{background:var(--paper)}
+    td.empty{padding-top:28px;padding-bottom:28px}
+    td .row{flex-wrap:nowrap}
+    td .row form{flex:1}
+    td .row .btn,td .row button,td[data-label=""] .btn,td[data-label=""] button{width:100%}
+    td .row select{flex:1;width:100%}
+    td[data-label=""] form{display:block}
+    .meter{min-width:0}
+
+    /* sign in / register */
+    .auth{grid-template-columns:1fr;margin-top:0}
+    .auth-side{padding:22px 18px;border-right:0;border-bottom:1px solid var(--brand-line)}
+    .auth-side h1{font-size:23px}
+    .auth-form{padding:22px 18px}
+    footer{padding:14px 16px 28px}
+  }
+  @media (max-width:480px){
+    .user-meta{display:none}
+    .page-head h1{font-size:23px}
+    .stat b{font-size:22px}
   }
   @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -1666,16 +1728,16 @@ TEMPLATES = {
       {% for b in books %}
       {% set pct = ((b.available_copies / b.total_copies) * 100)|round|int %}
       <tr>
-        <td><a class="title-link" href="{{ url_for('book_detail', book_id=b.id) }}">{{ b.title }}</a>
+        <td class="primary" data-label="Title"><a class="title-link" href="{{ url_for('book_detail', book_id=b.id) }}">{{ b.title }}</a>
             <span class="muted">{{ b.author }}</span></td>
-        <td>{{ b.category or '—' }}</td>
-        <td class="muted">{{ b.isbn or '—' }}</td>
-        <td style="min-width:160px">
+        <td data-label="Category">{{ b.category or '—' }}</td>
+        <td data-label="ISBN" class="muted">{{ b.isbn or '—' }}</td>
+        <td data-label="Availability" style="min-width:160px">
           {% if b.available_copies > 0 %}{{ b.available_copies }} of {{ b.total_copies }} available{% else %}All copies on loan{% endif %}
           <div class="meter {{ 'none' if b.available_copies == 0 else ('low' if pct < 35) }}"><i style="width:{{ pct }}%"></i></div>
         </td>
-        <td>{{ b.pending_reservations }}</td>
-        <td><a class="btn small ghost" href="{{ url_for('book_detail', book_id=b.id) }}">View record</a></td>
+        <td data-label="Holds">{{ b.pending_reservations }}</td>
+        <td data-label=""><a class="btn small ghost" href="{{ url_for('book_detail', book_id=b.id) }}">View record</a></td>
       </tr>
       {% else %}
       <tr><td colspan="6" class="empty"><b>No matching titles</b>Try a shorter keyword or check the spelling.</td></tr>
@@ -1710,7 +1772,7 @@ TEMPLATES = {
 
   {% if session.get('role') == 'student' %}
   <h3>Request this book</h3>
-  <div class="row">
+  <div class="row actions">
     <form method="post" action="{{ url_for('reserve', book_id=book.id) }}">
       <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <button class="btn">Reserve this book</button>
@@ -1741,8 +1803,8 @@ TEMPLATES = {
     <thead><tr><th style="width:80px">Place</th><th>Student</th><th>Joined</th></tr></thead>
     <tbody>
       {% for q in queue %}
-      <tr><td><b>{{ loop.index }}</b></td><td>{{ q.full_name }}</td>
-          <td class="muted">{{ q.created_at.replace('T', ' ') }}</td></tr>
+      <tr><td data-label="Place"><b>{{ loop.index }}</b></td><td data-label="Student">{{ q.full_name }}</td>
+          <td data-label="Joined" class="muted">{{ q.created_at.replace('T', ' ') }}</td></tr>
       {% else %}
       <tr><td colspan="3" class="empty"><b>No one is waiting</b>This book has no borrow queue at the moment.</td></tr>
       {% endfor %}
@@ -1774,12 +1836,12 @@ TEMPLATES = {
     <tbody>
       {% for e in my_entries %}
       <tr>
-        <td><b style="font-family:var(--serif);font-size:20px">{{ e.position }}</b>
+        <td data-label="Position"><b style="font-family:var(--serif);font-size:20px">{{ e.position }}</b>
             <span class="muted">{{ 'in this book’s line' if e.action == 'borrow' else 'in the return line' }} · est. wait {{ e.eta }}</span></td>
-        <td><span class="tag {{ 'borrowed' if e.action == 'borrow' else 'returned' }}">{{ e.action }}</span></td>
-        <td>{{ e.title or '—' }}<span class="muted">{{ e.waiting_reason }}</span></td>
-        <td class="muted">{{ e.created_at.replace('T', ' ') }}</td>
-        <td>
+        <td data-label="Request"><span class="tag {{ 'borrowed' if e.action == 'borrow' else 'returned' }}">{{ e.action }}</span></td>
+        <td data-label="Book">{{ e.title or '—' }}<span class="muted">{{ e.waiting_reason }}</span></td>
+        <td data-label="Joined" class="muted">{{ e.created_at.replace('T', ' ') }}</td>
+        <td data-label="">
           <form method="post" action="{{ url_for('queue_cancel', entry_id=e.id) }}"
                 data-confirm="Leave this queue? You will lose your place.">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
@@ -1804,9 +1866,9 @@ TEMPLATES = {
     <tbody>
       {% for r in reservations %}
       <tr>
-        <td>{{ r.title }}<span class="muted">{{ r.author }}</span></td>
-        <td class="muted">{{ r.created_at.replace('T', ' ') }}</td>
-        <td><span class="tag {{ r.status }}">{{ r.status }}</span>
+        <td data-label="Book">{{ r.title }}<span class="muted">{{ r.author }}</span></td>
+        <td data-label="Placed" class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td data-label="Status"><span class="tag {{ r.status }}">{{ r.status }}</span>
             {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
       </tr>
       {% else %}
@@ -1826,11 +1888,11 @@ TEMPLATES = {
     <tbody>
       {% for t in transactions %}
       <tr>
-        <td>{{ t.title }}</td>
-        <td class="muted">{{ t.borrow_date }}</td>
-        <td class="muted">{{ t.due_date }}</td>
-        <td><span class="tag {{ t.status }}">{{ t.status }}</span></td>
-        <td>
+        <td data-label="Book">{{ t.title }}</td>
+        <td data-label="Borrowed" class="muted">{{ t.borrow_date }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}</td>
+        <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+        <td data-label="">
           {% if t.status in ('borrowed', 'overdue') %}
           <form method="post" action="{{ url_for('queue_join') }}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
@@ -1888,13 +1950,13 @@ TEMPLATES = {
     <tbody>
       {% for q in queue %}
       <tr>
-        <td><b style="font-family:var(--serif);font-size:18px">{{ q.position }}</b><span class="muted">{{ 'per book' if q.action == 'borrow' else 'returns' }}</span></td>
-        <td>{{ q.full_name }}<span class="muted">{{ q.student_id or 'No student ID' }}</span></td>
-        <td><span class="tag {{ 'borrowed' if q.action == 'borrow' else 'returned' }}">{{ q.action }}</span></td>
-        <td>{{ q.title or '—' }}</td>
-        <td>{{ q.waiting_for }}<span class="muted">est. {{ q.eta }}</span></td>
-        <td class="muted" style="max-width:200px">{{ q.waiting_reason }}</td>
-        <td>
+        <td data-label="Place"><b style="font-family:var(--serif);font-size:18px">{{ q.position }}</b><span class="muted">{{ 'per book' if q.action == 'borrow' else 'returns' }}</span></td>
+        <td data-label="Student">{{ q.full_name }}<span class="muted">{{ q.student_id or 'No student ID' }}</span></td>
+        <td data-label="Request"><span class="tag {{ 'borrowed' if q.action == 'borrow' else 'returned' }}">{{ q.action }}</span></td>
+        <td data-label="Book">{{ q.title or '—' }}</td>
+        <td data-label="Waiting">{{ q.waiting_for }}<span class="muted">est. {{ q.eta }}</span></td>
+        <td data-label="Note" class="muted" style="max-width:200px">{{ q.waiting_reason }}</td>
+        <td data-label="">
           <div class="row">
             <form method="post" action="{{ url_for('serve_queue', entry_id=q.id) }}">
               <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
@@ -1925,12 +1987,12 @@ TEMPLATES = {
     <tbody>
       {% for r in reservations %}
       <tr>
-        <td>{{ r.full_name }}<span class="muted">{{ r.student_id or 'No student ID' }}</span></td>
-        <td>{{ r.title }}</td>
-        <td class="muted">{{ r.created_at.replace('T', ' ') }}</td>
-        <td><span class="tag {{ r.status }}">{{ r.status }}</span>
+        <td data-label="Student">{{ r.full_name }}<span class="muted">{{ r.student_id or 'No student ID' }}</span></td>
+        <td data-label="Book">{{ r.title }}</td>
+        <td data-label="Placed" class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td data-label="Status"><span class="tag {{ r.status }}">{{ r.status }}</span>
             {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
-        <td>
+        <td data-label="">
           <div class="row">
             <form method="post" action="{{ url_for('handle_reservation', res_id=r.id, decision='fulfill') }}">
               <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
@@ -1960,12 +2022,12 @@ TEMPLATES = {
     <tbody>
       {% for t in recent %}
       <tr>
-        <td>{{ t.full_name }}</td>
-        <td>{{ t.title }}</td>
-        <td class="muted">{{ t.borrow_date }}</td>
-        <td class="muted">{{ t.due_date }}</td>
-        <td class="muted">{{ t.return_date or '—' }}</td>
-        <td><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+        <td data-label="Student">{{ t.full_name }}</td>
+        <td data-label="Book">{{ t.title }}</td>
+        <td data-label="Borrowed" class="muted">{{ t.borrow_date }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}</td>
+        <td data-label="Returned" class="muted">{{ t.return_date or '—' }}</td>
+        <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
       </tr>
       {% else %}
       <tr><td colspan="6" class="empty"><b>No transactions yet</b>Loans will be recorded here.</td></tr>
@@ -2010,11 +2072,11 @@ TEMPLATES = {
     <tbody>
       {% for b in books %}
       <tr>
-        <td><b>{{ b.title }}</b><span class="muted">{{ b.author }}</span></td>
-        <td>{{ b.category or '—' }}</td>
-        <td class="muted">{{ b.isbn or '—' }}</td>
-        <td><span class="tag {{ 'done' if b.available_copies > 0 else 'cancelled' }}">{{ b.available_copies }} / {{ b.total_copies }}</span></td>
-        <td>
+        <td class="primary" data-label="Title"><b>{{ b.title }}</b><span class="muted">{{ b.author }}</span></td>
+        <td data-label="Category">{{ b.category or '—' }}</td>
+        <td data-label="ISBN" class="muted">{{ b.isbn or '—' }}</td>
+        <td data-label="Available"><span class="tag {{ 'done' if b.available_copies > 0 else 'cancelled' }}">{{ b.available_copies }} / {{ b.total_copies }}</span></td>
+        <td data-label="">
           <div class="row">
             <a class="btn small ghost" href="{{ url_for('admin_book_edit', book_id=b.id) }}">Edit</a>
             <form method="post" action="{{ url_for('admin_book_delete', book_id=b.id) }}"
@@ -2055,7 +2117,7 @@ TEMPLATES = {
     <label for="copies">Total copies</label>
     <input id="copies" type="number" name="total_copies" min="1" max="10000" value="{{ form.total_copies or book.total_copies }}">
     <div class="hint">{{ unavailable }} copy(ies) are on loan or on hold, so the total cannot go below that.</div>
-    <div class="row" style="margin-top:24px">
+    <div class="row actions" style="margin-top:24px">
       <button class="btn">Save changes</button>
       <a class="btn ghost" href="{{ url_for('admin_books') }}">Cancel</a>
     </div>
@@ -2079,12 +2141,12 @@ TEMPLATES = {
     <tbody>
       {% for u in users %}
       <tr>
-        <td><b>{{ u.full_name }}</b>{% if u.id == session.get('user_id') %} <span class="tag">You</span>{% endif %}
+        <td class="primary" data-label="Name"><b>{{ u.full_name }}</b>{% if u.id == session.get('user_id') %} <span class="tag">You</span>{% endif %}
             <span class="muted">{{ u.username }}</span></td>
-        <td class="muted">{{ u.student_id or '—' }}</td>
-        <td class="muted">{{ u.email or '—' }}</td>
-        <td>{{ u.on_loan }}</td>
-        <td>
+        <td data-label="Student ID" class="muted">{{ u.student_id or '—' }}</td>
+        <td data-label="Email" class="muted">{{ u.email or '—' }}</td>
+        <td data-label="On loan">{{ u.on_loan }}</td>
+        <td data-label="Role">
           {% if u.id == session.get('user_id') %}
             <span class="tag pending">{{ u.role }}</span>
           {% else %}

@@ -7,6 +7,8 @@ Features
   * Student / Librarian / Admin accounts (hashed passwords)
   * Public registration creates STUDENT accounts only (strong password +
     password confirmation required; no email collected)
+  * Full name accepts letters and spaces only, username accepts letters only,
+    and student ID accepts digits only (checked in the browser and on the server)
   * Librarian and admin accounts can only be created by an existing admin
   * Book inventory: search, view availability, admin CRUD
   * Book reservations (pending -> ready -> fulfilled / cancelled / expired)
@@ -142,6 +144,13 @@ _DUMMY_HASH = generate_password_hash("not-a-real-password")
 
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
+
+# Registration field rules.
+# Full name: letters (including accented ones such as ñ) separated by single
+# spaces. No numbers or symbols.
+FULL_NAME_RE = re.compile(r"^[^\W\d_]+(?: [^\W\d_]+)*$")
+# Student ID: digits only (ASCII 0-9), up to 30 of them.
+STUDENT_ID_RE = re.compile(r"^[0-9]{1,30}$")
 
 
 def password_problem(password):
@@ -1035,7 +1044,8 @@ def register():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         confirm_password = request.form.get("confirm_password", "")
-        full_name = request.form.get("full_name", "").strip()
+        # Collapse repeated spaces so "Juan   Dela  Cruz" is stored cleanly.
+        full_name = " ".join(request.form.get("full_name", "").split())
         student_id = request.form.get("student_id", "").strip() or None
         # NOTE: no "role" field is ever read from the form. Every account
         # created here is a student; staff roles are granted by an admin only.
@@ -1053,8 +1063,12 @@ def register():
             flash("Passwords do not match.", "error")
         elif len(full_name) > 100:
             flash("Full name is too long.", "error")
-        elif student_id and len(student_id) > 30:
-            flash("Student ID is too long.", "error")
+        elif not FULL_NAME_RE.match(full_name):
+            flash("Full name may contain letters and spaces only. "
+                  "Numbers and symbols are not allowed.", "error")
+        elif student_id and not STUDENT_ID_RE.match(student_id):
+            flash("Student ID must contain numbers only (no letters, "
+                  "spaces or symbols), up to 30 digits.", "error")
         elif db.execute("SELECT 1 FROM users WHERE lower(username)=lower(?)",
                         (username,)).fetchone():
             flash("That username is already taken.", "error")
@@ -2770,7 +2784,10 @@ TEMPLATES = {
     <form method="post">
       <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <label for="full_name">Full name *</label>
-      <input id="full_name" name="full_name" maxlength="100" required autofocus>
+      <input id="full_name" name="full_name" maxlength="100"
+             pattern="[A-Za-zÀ-ÖØ-öø-ÿ]+( [A-Za-zÀ-ÖØ-öø-ÿ]+)*"
+             title="Letters and spaces only. No numbers or symbols." required autofocus>
+      <div class="hint">Letters and spaces only. No numbers or symbols.</div>
       <label for="username">Username *</label>
       <input id="username" name="username" minlength="3" maxlength="30" pattern="[A-Za-z]{3,30}" title="Use 3–30 letters only; no numbers or symbols." required>
       <div class="hint">3–30 letters only. No numbers, spaces or symbols.</div>
@@ -2782,7 +2799,9 @@ TEMPLATES = {
       <label for="confirm_password">Confirm password *</label>
       <input id="confirm_password" type="password" name="confirm_password" maxlength="128" autocomplete="new-password" required>
       <label for="student_id">Student ID</label>
-      <input id="student_id" name="student_id" maxlength="30" placeholder="e.g. 2021-00123">
+      <input id="student_id" name="student_id" maxlength="30" inputmode="numeric"
+             pattern="[0-9]{1,30}" title="Numbers only." placeholder="e.g. 202100123">
+      <div class="hint">Numbers only. No letters, spaces or symbols.</div>
       <div style="margin-top:22px"><button class="btn block">Create account</button></div>
     </form>
     <p class="muted" style="margin-top:18px">Already registered? <a href="{{ url_for('login') }}">Sign in</a></p>
@@ -2799,6 +2818,18 @@ TEMPLATES = {
     }
     p.addEventListener('input', check);
     c.addEventListener('input', check);
+
+    // Remove disallowed characters as the user types or pastes.
+    function restrict(id, pattern) {
+      var el = document.getElementById(id);
+      el.addEventListener('input', function () {
+        var cleaned = el.value.replace(pattern, '');
+        if (cleaned !== el.value) el.value = cleaned;
+      });
+    }
+    restrict('full_name', /[^A-Za-zÀ-ÖØ-öø-ÿ ]/g);  // letters and spaces
+    restrict('username', /[^A-Za-z]/g);              // letters only
+    restrict('student_id', /[^0-9]/g);               // digits only
   })();
 </script>
 {% endblock %}

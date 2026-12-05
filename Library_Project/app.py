@@ -43,6 +43,7 @@ Features
     3 failed attempts lock the sign-in for 5 minutes
   * Pagination on long lists
   * Reports page with CSV export
+  * All dates and times are in Philippine time (UTC+08:00)
 
 Run:
     pip install -r requirements.txt
@@ -72,7 +73,7 @@ import warnings
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from flask import (Flask, Response, abort, flash, g, redirect, render_template,
@@ -104,6 +105,11 @@ MAX_UNPAID_FINE = 100    # borrowing is blocked when unpaid fines exceed this
 DUE_SOON_DAYS = 2        # "due soon" notification window
 PER_PAGE = 20            # rows per page on long lists
 NOTIFICATION_KEEP_DAYS = 60
+
+# All dates and times in the app use Philippine time (UTC+08:00), whatever the
+# server's own clock is set to (Vercel servers run on UTC). The Philippines has
+# no daylight saving time, so a fixed offset is exact and needs no tz database.
+PH_TZ = timezone(timedelta(hours=8), "PHT")
 
 # Usernames that students may not register (prevents look-alike staff names).
 # Built-in administrator login (override with ADMIN_USERNAME / ADMIN_PASSWORD).
@@ -489,12 +495,21 @@ def init_db():
         conn.close()
 
 
+def ph_now():
+    """Current Philippine time (UTC+08:00).
+
+    Returned without tzinfo so it matches the "YYYY-MM-DDTHH:MM:SS" text stored
+    in the database and can be compared with it directly.
+    """
+    return datetime.now(PH_TZ).replace(tzinfo=None)
+
+
 def now_iso():
-    return datetime.now().isoformat(timespec="seconds")
+    return ph_now().isoformat(timespec="seconds")
 
 
 def today_iso():
-    return datetime.now().date().isoformat()
+    return ph_now().date().isoformat()
 
 
 def parse_int(value, default=None, min_val=None, max_val=None):
@@ -611,7 +626,7 @@ def humanize_since(iso_string):
         then = datetime.fromisoformat(iso_string)
     except (TypeError, ValueError):
         return "—"
-    seconds = max(0, (datetime.now() - then).total_seconds())
+    seconds = max(0, (ph_now() - then).total_seconds())
     if seconds < 60:
         return "just now"
     minutes = int(seconds // 60)
@@ -657,7 +672,7 @@ def notify_staff(db, message, kind="info", link="/librarian", dedupe=None):
 
 def generate_due_notifications(db):
     """Create 'due soon' and 'overdue' notices for every active loan (idempotent)."""
-    today = datetime.now().date()
+    today = ph_now().date()
     now = now_iso()
     db.execute(
         "INSERT INTO notifications(user_id, message, kind, link, created_at, dedupe_key) "
@@ -787,7 +802,7 @@ def allocate_reservations(db, book_id):
         if changed.rowcount != 1:
             break
         ready = now_iso()
-        expiry = (datetime.now() + timedelta(hours=RESERVATION_HOLD_HOURS)
+        expiry = (ph_now() + timedelta(hours=RESERVATION_HOLD_HOURS)
                   ).isoformat(timespec="seconds")
         db.execute(
             "UPDATE reservations SET status='ready',ready_at=?,expires_at=? "
@@ -839,7 +854,7 @@ def run_maintenance(db):
         refresh_overdue(db)
         refresh_reservations(db)
         generate_due_notifications(db)
-        cutoff = (datetime.now() - timedelta(days=NOTIFICATION_KEEP_DAYS)
+        cutoff = (ph_now() - timedelta(days=NOTIFICATION_KEEP_DAYS)
                   ).isoformat(timespec="seconds")
         db.execute("DELETE FROM notifications WHERE read_at IS NOT NULL "
                    "AND created_at < ?", (cutoff,))
@@ -1669,7 +1684,7 @@ def serve_queue(entry_id):
             db.rollback()
             flash("Serve the oldest request in this queue first.", "error")
             return redirect(url_for("librarian_dashboard"))
-        now = datetime.now()
+        now = ph_now()
         if entry["action"] == "borrow":
             book = db.execute("SELECT * FROM books WHERE id=?",
                               (entry["book_id"],)).fetchone()
@@ -1815,7 +1830,7 @@ def handle_reservation(res_id, decision):
             flash(reason, "error")
             return redirect(url_for("librarian_dashboard"))
 
-        now = datetime.now()
+        now = ph_now()
         due = (now + timedelta(days=LOAN_DAYS)).date().isoformat()
         db.execute(
             "INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) "
@@ -1974,7 +1989,7 @@ def desk_issue():
             db.rollback()
             flash("No copy of this book is available right now.", "error")
             return redirect(url_for("librarian_desk"))
-        now = datetime.now()
+        now = ph_now()
         due = (now + timedelta(days=LOAN_DAYS)).date().isoformat()
         db.execute(
             "INSERT INTO transactions(book_id,user_id,borrow_date,due_date,status) "
@@ -2827,7 +2842,7 @@ TEMPLATES = {
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
-<footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready. Overdue books are fined ₱{{ fine_per_day }} per day.</footer>
+<footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready. Overdue books are fined ₱{{ fine_per_day }} per day. All times are Philippine time (UTC+8).</footer>
 <script>
   // "See password" checkbox for every form that has password fields.
   document.querySelectorAll('form').forEach(function (form, n) {

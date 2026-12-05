@@ -39,7 +39,8 @@ Features
   * Fines are stored at return time (changing FINE_PER_DAY no longer
     rewrites history); admins can waive a fine; accounts with unpaid fines
     cannot be deleted
-  * Login throttling stored in the database (works on serverless)
+  * Login throttling stored in the database (works on serverless):
+    3 failed attempts lock the sign-in for 5 minutes
   * Pagination on long lists
   * Reports page with CSV export
 
@@ -145,9 +146,10 @@ app.config.update(
 )
 
 # Login throttling (stored in the login_attempts table so it works across
-# serverless instances).
+# serverless instances). After LOGIN_MAX_ATTEMPTS failed logins the sign-in is
+# locked for LOGIN_WINDOW_SECONDS.
 LOGIN_WINDOW_SECONDS = 300
-LOGIN_MAX_ATTEMPTS = 5
+LOGIN_MAX_ATTEMPTS = 3
 _DUMMY_HASH = generate_password_hash("not-a-real-password")
 
 PASSWORD_MIN_LENGTH = 8
@@ -1024,7 +1026,8 @@ def _client_ip():
     return (request.remote_addr or "?")[:64]
 
 
-def _login_rate_limited(db, ip, username):
+def _login_attempt_count(db, ip, username):
+    """Number of failed logins from this client for this username in the window."""
     # Keyed on client + username so one attacker cannot lock a real user out
     # of their own account from a different address.
     cutoff = time.time() - LOGIN_WINDOW_SECONDS
@@ -1032,7 +1035,17 @@ def _login_rate_limited(db, ip, username):
         "SELECT COUNT(*) AS c FROM login_attempts "
         "WHERE ip=? AND username=? AND attempted_at>?",
         (ip, username.lower()[:64], cutoff)).fetchone()
-    return row["c"] >= LOGIN_MAX_ATTEMPTS
+    return row["c"]
+
+
+def _login_rate_limited(db, ip, username):
+    return _login_attempt_count(db, ip, username) >= LOGIN_MAX_ATTEMPTS
+
+
+def _lockout_message():
+    minutes = max(1, LOGIN_WINDOW_SECONDS // 60)
+    return (f"Too many failed login attempts. Sign-in is locked for "
+            f"{minutes} minute(s). Please try again later.")
 
 
 def _record_login_attempt(db, ip, username):
@@ -1130,8 +1143,9 @@ def login():
         password = request.form.get("password", "")
         db = get_db()
         ip = _client_ip()
+        # Locked out after LOGIN_MAX_ATTEMPTS failed logins.
         if _login_rate_limited(db, ip, username):
-            flash("Too many login attempts. Please wait a few minutes.", "error")
+            flash(_lockout_message(), "error")
             return render_template("login.html")
         user = db.execute("SELECT * FROM users WHERE username=?",
                           (username,)).fetchone()
@@ -1157,7 +1171,14 @@ def login():
             flash(f"Welcome back, {user['full_name']}!", "success")
             return redirect(url_for("home"))
         _record_login_attempt(db, ip, username)
-        flash("Invalid username or password.", "error")
+        used = _login_attempt_count(db, ip, username)
+        remaining = LOGIN_MAX_ATTEMPTS - used
+        if remaining <= 0:
+            # Third failed attempt: lock right away.
+            flash(_lockout_message(), "error")
+        else:
+            flash(f"Invalid username or password. {remaining} attempt(s) left "
+                  "before sign-in is locked.", "error")
     return render_template("login.html")
 
 
@@ -2857,7 +2878,7 @@ TEMPLATES = {
   </div>
   <div class="auth-form">
     <h2>Sign in</h2>
-    <p class="muted">Use your library account.</p>
+    <p class="muted">Use your library account. After 3 failed attempts, sign-in is locked for a few minutes.</p>
     <form method="post" id="login-form">
       <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <label for="username">Username</label>

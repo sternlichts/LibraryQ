@@ -14,6 +14,13 @@ Features
   * Librarian dashboard: live queue monitor, serve / cancel entries,
     confirm reservations, overdue tracking, recent activity
   * Admin panel: manage books, user roles, and delete accounts
+  * NEW: borrow limit per student (MAX_ACTIVE_LOANS)
+  * NEW: overdue fines (FINE_PER_DAY) with a "mark paid" action for staff;
+    borrowing is blocked while unpaid fines exceed MAX_UNPAID_FINE
+  * NEW: loan renewals (MAX_RENEWALS) unless another student has reserved
+  * NEW: change password; admin "reset password" (temporary password, must be
+    changed at next sign-in); the built-in default admin password must be
+    changed on first login
 
 Run:
     pip install flask
@@ -23,8 +30,9 @@ Run:
 
 Administrator login (created automatically on first start):
     Username: LibAdmin
-    Password: Admin_2O26*
-Override with ADMIN_USERNAME / ADMIN_PASSWORD environment variables if wanted.
+    Password: Admin_2O26*   (you will be forced to change it at first login)
+Override with ADMIN_USERNAME / ADMIN_PASSWORD environment variables if wanted
+(an ADMIN_PASSWORD you set yourself is not forced to change).
 There are no other built-in accounts. Students register themselves; the admin
 promotes librarians from the Users page.
 """
@@ -65,6 +73,11 @@ LOAN_DAYS = 14           # borrowing period
 AVG_SERVICE_MINUTES = 2  # used for wait-time estimates
 RESERVATION_HOLD_HOURS = 48
 DASHBOARD_REFRESH_SECONDS = 15
+
+MAX_ACTIVE_LOANS = 5     # books a student may hold at once
+MAX_RENEWALS = 1         # times one loan can be extended
+FINE_PER_DAY = 5         # pesos per day overdue
+MAX_UNPAID_FINE = 100    # borrowing is blocked when unpaid fines exceed this
 
 # Usernames that students may not register (prevents look-alike staff names).
 # Built-in administrator login (override with ADMIN_USERNAME / ADMIN_PASSWORD).
@@ -266,6 +279,46 @@ def refresh_overdue(db):
     )
 
 
+# ---- Fines and borrowing limits -------------------------------------------
+def fine_for(due_date, return_date=None):
+    """Fine in pesos: whole days late (until return, or today) x FINE_PER_DAY."""
+    try:
+        end = datetime.fromisoformat(return_date or today_iso()).date()
+        due = datetime.fromisoformat(due_date).date()
+    except (TypeError, ValueError):
+        return 0
+    return max(0, (end - due).days) * FINE_PER_DAY
+
+
+def unpaid_fines(db, user_id):
+    """Total of this student's unpaid fines (returned-late and still-overdue)."""
+    rows = db.execute(
+        "SELECT due_date, return_date FROM transactions "
+        "WHERE user_id=? AND fine_paid=0 AND "
+        "((return_date IS NOT NULL AND return_date > due_date) "
+        " OR (return_date IS NULL AND due_date < ?))",
+        (user_id, today_iso())).fetchall()
+    return sum(fine_for(r["due_date"], r["return_date"]) for r in rows)
+
+
+def active_loan_count(db, user_id):
+    return db.execute(
+        "SELECT COUNT(*) AS c FROM transactions WHERE user_id=? "
+        "AND status IN ('borrowed','overdue')", (user_id,)).fetchone()["c"]
+
+
+def borrow_block_reason(db, user_id):
+    """Return why this student may not borrow right now, or None."""
+    if active_loan_count(db, user_id) >= MAX_ACTIVE_LOANS:
+        return (f"Borrowing is blocked: the limit of {MAX_ACTIVE_LOANS} "
+                "active loans is reached.")
+    owed = unpaid_fines(db, user_id)
+    if owed > MAX_UNPAID_FINE:
+        return (f"Borrowing is blocked: unpaid fines of ₱{owed} exceed "
+                f"the ₱{MAX_UNPAID_FINE} limit.")
+    return None
+
+
 def humanize_since(iso_string):
     """Turn an ISO timestamp into a short 'how long ago' label."""
     try:
@@ -295,7 +348,9 @@ def csrf_token():
 @app.context_processor
 def inject_globals():
     return {"csrf_token": csrf_token, "loan_days": LOAN_DAYS,
-            "hold_hours": RESERVATION_HOLD_HOURS}
+            "hold_hours": RESERVATION_HOLD_HOURS, "fine_for": fine_for,
+            "fine_per_day": FINE_PER_DAY, "max_renewals": MAX_RENEWALS,
+            "max_loans": MAX_ACTIVE_LOANS, "max_fine": MAX_UNPAID_FINE}
 
 
 @app.before_request
@@ -308,7 +363,8 @@ def security_checks():
     uid = session.get("user_id")
     if uid:
         user = get_db().execute(
-            "SELECT id, username, full_name, role FROM users WHERE id=?", (uid,)
+            "SELECT id, username, full_name, role, must_change_password "
+            "FROM users WHERE id=?", (uid,)
         ).fetchone()
         if user is None:
             session.clear()
@@ -320,6 +376,11 @@ def security_checks():
                 full_name=user["full_name"],
                 role=user["role"],
             )
+            # Accounts with a temporary / default password must set a new one
+            # before using anything else.
+            if (user["must_change_password"] and request.endpoint not in
+                    ("change_password", "logout", "healthz", "static")):
+                return redirect(url_for("change_password"))
 
 
 @app.after_request
@@ -502,6 +563,9 @@ def bootstrap_admin(conn):
     from DEFAULT_ADMIN_USERNAME / DEFAULT_ADMIN_PASSWORD. Once any admin exists
     this does nothing, so an account an admin deletes is never re-created and
     a password changed later is never overwritten.
+
+    When the built-in default password is used, the admin must change it at
+    first login.
     """
     if conn.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
         return
@@ -521,15 +585,15 @@ def bootstrap_admin(conn):
                           "page or choose a different ADMIN_USERNAME.")
         return
     conn.execute(
-        "INSERT INTO users(username, password_hash, full_name, student_id, email, role) "
-        "VALUES (?,?,?,?,?,'admin')",
+        "INSERT INTO users(username, password_hash, full_name, student_id, email, "
+        "role, must_change_password) VALUES (?,?,?,?,?,'admin',?)",
         (username, generate_password_hash(password),
          (os.environ.get("ADMIN_FULL_NAME") or "Library Administrator").strip(),
-         None, None))
+         None, None, 0 if os.environ.get("ADMIN_PASSWORD") else 1))
 
 
 def init_db():
-    """Create tables, clean out legacy demo accounts and seed first-run data."""
+    """Create tables, migrate older databases, clean legacy demo accounts and seed data."""
     conn = sqlite3.connect(DATABASE)
     try:
         conn.row_factory = sqlite3.Row
@@ -541,6 +605,17 @@ def init_db():
             conn.execute("ALTER TABLE reservations ADD COLUMN ready_at TEXT")
         if "expires_at" not in reservation_columns:
             conn.execute("ALTER TABLE reservations ADD COLUMN expires_at TEXT")
+
+        # Columns added for renewals, fines and forced password change.
+        for table, col, ddl in (
+            ("transactions", "renewals", "INTEGER NOT NULL DEFAULT 0"),
+            ("transactions", "fine_paid", "INTEGER NOT NULL DEFAULT 0"),
+            ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
         conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_queue_waiting_order
                 ON queue_entries(status, action, created_at, id);
@@ -734,6 +809,9 @@ def login():
             session["username"] = user["username"]
             session["full_name"] = user["full_name"]
             session["role"] = user["role"]
+            if user["must_change_password"]:
+                flash("Please set a new password before continuing.", "info")
+                return redirect(url_for("change_password"))
             flash(f"Welcome back, {user['full_name']}!", "success")
             return redirect(url_for("home"))
         _record_login_attempt(key)
@@ -746,6 +824,34 @@ def logout():
     session.clear()
     flash("You have been logged out.", "info")
     return redirect(url_for("login"))
+
+
+@app.route("/account/password", methods=["GET", "POST"])
+@login_required
+def change_password():
+    """Let any signed-in user change their own password."""
+    if request.method == "POST":
+        current = request.form.get("current_password", "")
+        new = request.form.get("new_password", "")
+        confirm = request.form.get("confirm_password", "")
+        db = get_db()
+        user = db.execute("SELECT * FROM users WHERE id=?",
+                          (session["user_id"],)).fetchone()
+        if not check_password_hash(user["password_hash"], current):
+            flash("Your current password is incorrect.", "error")
+        elif password_problem(new):
+            flash(password_problem(new), "error")
+        elif new != confirm:
+            flash("New passwords do not match.", "error")
+        elif check_password_hash(user["password_hash"], new):
+            flash("The new password must be different from the current one.", "error")
+        else:
+            db.execute("UPDATE users SET password_hash=?, must_change_password=0 "
+                       "WHERE id=?", (generate_password_hash(new), user["id"]))
+            db.commit()
+            flash("Password changed.", "success")
+            return redirect(url_for("home"))
+    return render_template("change_password.html")
 
 
 # --------------------------------------------------------------------------
@@ -823,7 +929,11 @@ def reserve(book_id):
             "SELECT 1 FROM queue_entries WHERE book_id=? AND user_id=? "
             "AND action='borrow' AND status='waiting'", (book_id, uid)
         ).fetchone()
-        if active_loan_exists(db, uid, book_id):
+        block = borrow_block_reason(db, uid)
+        if block:
+            db.rollback()
+            flash(block, "info")
+        elif active_loan_exists(db, uid, book_id):
             db.rollback()
             flash("You already have this book on loan.", "info")
         elif duplicate:
@@ -874,6 +984,11 @@ def queue_join():
                 db.rollback()
                 flash("Book not found.", "error")
                 return redirect(url_for("books"))
+            block = borrow_block_reason(db, user_id)
+            if block:
+                db.rollback()
+                flash(block, "info")
+                return redirect(url_for("book_detail", book_id=book_id))
             duplicate = db.execute(
                 "SELECT 1 FROM queue_entries WHERE user_id=? AND action='borrow' "
                 "AND book_id=? AND status='waiting'",
@@ -952,6 +1067,43 @@ def queue_cancel(entry_id):
     return redirect_back()  # REFINED: no more blind redirect to the Referer header.
 
 
+@app.post("/loans/<int:tx_id>/renew")
+@role_required("student")
+def renew_loan(tx_id):
+    """Extend a loan by LOAN_DAYS, up to MAX_RENEWALS times.
+
+    Not allowed when the loan is already overdue or when another student has
+    a pending reservation for the same book.
+    """
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        tx = db.execute(
+            "SELECT * FROM transactions WHERE id=? AND user_id=? AND status='borrowed'",
+            (tx_id, session["user_id"])).fetchone()
+        if tx is None or tx["due_date"] < today_iso():
+            db.rollback()
+            flash("Only loans that are not overdue can be renewed.", "error")
+        elif tx["renewals"] >= MAX_RENEWALS:
+            db.rollback()
+            flash(f"This loan was already renewed {MAX_RENEWALS} time(s).", "error")
+        elif next_pending_reservation(db, tx["book_id"]):
+            db.rollback()
+            flash("Another student has reserved this book, so it can't be renewed.",
+                  "error")
+        else:
+            new_due = (datetime.fromisoformat(tx["due_date"]).date()
+                       + timedelta(days=LOAN_DAYS)).isoformat()
+            db.execute("UPDATE transactions SET due_date=?, renewals=renewals+1 "
+                       "WHERE id=?", (new_due, tx_id))
+            db.commit()
+            flash(f"Loan renewed. New due date: {new_due}.", "success")
+    except Exception:
+        db.rollback()
+        raise
+    return redirect(url_for("my_queue"))
+
+
 @app.route("/my/queue")
 @login_required
 def my_queue():
@@ -973,7 +1125,9 @@ def my_queue():
     return render_template("my_queue.html", my_entries=my_entries,
                            reservations=reservations,
                            transactions=transactions, queue_len=len(waiting),
-                           today=today_iso())
+                           today=today_iso(),
+                           unpaid=unpaid_fines(db, session["user_id"]),
+                           active_loans=active_loan_count(db, session["user_id"]))
 
 
 @app.route("/librarian")
@@ -1001,6 +1155,14 @@ def librarian_dashboard():
         """SELECT t.*,b.title,u.full_name FROM transactions t
            JOIN books b ON b.id=t.book_id JOIN users u ON u.id=t.user_id
            ORDER BY t.borrow_date DESC,t.id DESC LIMIT 15""").fetchall()
+    fines = [{**dict(r), "fine": fine_for(r["due_date"], r["return_date"])}
+             for r in db.execute(
+        """SELECT t.*,b.title,u.full_name,u.student_id FROM transactions t
+           JOIN books b ON b.id=t.book_id JOIN users u ON u.id=t.user_id
+           WHERE t.fine_paid=0 AND
+             ((t.return_date IS NOT NULL AND t.return_date > t.due_date)
+              OR (t.return_date IS NULL AND t.due_date < ?))
+           ORDER BY t.due_date""", (today_iso(),)).fetchall()]
     stats = {
         "titles": db.execute("SELECT COUNT(*) AS c FROM books").fetchone()["c"],
         "available": db.execute(
@@ -1014,8 +1176,8 @@ def librarian_dashboard():
         "reservations": len(reservations),
     }
     return render_template("librarian.html", queue=queue, reservations=reservations,
-                           stats=stats, recent=recent, today=today_iso(),
-                           queue_filter=queue_filter,
+                           stats=stats, recent=recent, fines=fines,
+                           today=today_iso(), queue_filter=queue_filter,
                            refresh_seconds=DASHBOARD_REFRESH_SECONDS)
 
 
@@ -1063,6 +1225,11 @@ def serve_queue(entry_id):
                 flash("This student already has an active loan. "
                       "Cancel the duplicate queue entry.", "error")
                 return redirect(url_for("librarian_dashboard"))
+            reason = borrow_block_reason(db, entry["user_id"])
+            if reason:
+                db.rollback()
+                flash(reason + " Remove the request or settle it first.", "error")
+                return redirect(url_for("librarian_dashboard"))
             updated = db.execute(
                 "UPDATE books SET available_copies=available_copies-1 "
                 "WHERE id=? AND available_copies>0", (book["id"],))
@@ -1098,6 +1265,10 @@ def serve_queue(entry_id):
                 "WHERE id=?", (tx["book_id"],))
             allocate_reservations(db, tx["book_id"])
             message = f"Return served — “{tx['title']}” is back."
+            late_fine = fine_for(tx["due_date"], now.date().isoformat())
+            if late_fine:
+                message += (f" Late fine due: ₱{late_fine} "
+                            "(see the Fines list to mark it paid).")
             if next_pending_reservation(db, tx["book_id"]):
                 message += (" A pending reservation now has priority for this copy; "
                             "fulfil it before ordinary borrowing.")
@@ -1167,6 +1338,12 @@ def handle_reservation(res_id, decision):
                   "error")
             return redirect(url_for("librarian_dashboard"))
 
+        reason = borrow_block_reason(db, res["user_id"])
+        if reason:
+            db.rollback()
+            flash(reason, "error")
+            return redirect(url_for("librarian_dashboard"))
+
         now = datetime.now()
         due = (now + timedelta(days=LOAN_DAYS)).date().isoformat()
         db.execute(
@@ -1181,6 +1358,22 @@ def handle_reservation(res_id, decision):
     except Exception:
         db.rollback()
         raise
+    return redirect(url_for("librarian_dashboard"))
+
+
+@app.post("/librarian/loans/<int:tx_id>/fine-paid")
+@role_required("librarian", "admin")
+def mark_fine_paid(tx_id):
+    """Mark a returned loan's fine as paid (fines on unreturned books keep growing)."""
+    db = get_db()
+    changed = db.execute(
+        "UPDATE transactions SET fine_paid=1 "
+        "WHERE id=? AND fine_paid=0 AND return_date IS NOT NULL", (tx_id,))
+    db.commit()
+    if changed.rowcount:
+        flash("Fine marked as paid.", "success")
+    else:
+        flash("Nothing to mark (book not yet returned, or already paid).", "error")
     return redirect(url_for("librarian_dashboard"))
 
 
@@ -1350,6 +1543,28 @@ def admin_users():
     return render_template("admin_users.html", users=rows)
 
 
+@app.post("/admin/users/<int:user_id>/reset-password")
+@role_required("admin")
+def admin_user_reset_password(user_id):
+    """Give a user a temporary password; they must change it at next sign-in."""
+    if user_id == session["user_id"]:
+        flash("Use the Password page to change your own password.", "error")
+        return redirect(url_for("admin_users"))
+    db = get_db()
+    user = db.execute("SELECT id, username FROM users WHERE id=?",
+                      (user_id,)).fetchone()
+    if user is None:
+        flash("User not found.", "error")
+        return redirect(url_for("admin_users"))
+    temp = secrets.token_urlsafe(9)
+    db.execute("UPDATE users SET password_hash=?, must_change_password=1 WHERE id=?",
+               (generate_password_hash(temp), user_id))
+    db.commit()
+    flash(f"Temporary password for “{user['username']}”: {temp} — give it to them "
+          "privately. They must change it at next sign-in.", "success")
+    return redirect(url_for("admin_users"))
+
+
 @app.post("/admin/users/<int:user_id>/delete")
 @role_required("admin")
 def admin_user_delete(user_id):
@@ -1499,6 +1714,7 @@ TEMPLATES = {
   .user-meta{line-height:1.2;text-align:right}
   .user-meta b{display:block;font-size:14px}
   .user-meta span{font-size:12.5px;color:var(--muted);text-transform:capitalize}
+  .user-box form{margin:0}
 
   /* ---------- layout ---------- */
   main{max-width:1160px;margin:0 auto;padding:32px 24px 64px}
@@ -1730,6 +1946,7 @@ TEMPLATES = {
     {% if session.get('user_id') %}
     <div class="user-box">
       <div class="user-meta"><b>{{ session.get('full_name') }}</b><span>{{ session.get('role') }}</span></div>
+      <a class="btn small ghost" href="{{ url_for('change_password') }}">Password</a>
       <form method="post" action="{{ url_for('logout') }}">
         <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <button class="btn small ghost">Sign out</button>
@@ -1753,7 +1970,7 @@ TEMPLATES = {
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
-<footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready.</footer>
+<footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready. Overdue books are fined ₱{{ fine_per_day }} per day.</footer>
 <script>
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (e) {
@@ -1834,6 +2051,45 @@ TEMPLATES = {
 <script>
   (function () {
     var p = document.getElementById('password');
+    var c = document.getElementById('confirm_password');
+    function check() {
+      c.setCustomValidity(c.value && c.value !== p.value ? 'Passwords do not match.' : '');
+    }
+    p.addEventListener('input', check);
+    c.addEventListener('input', check);
+  })();
+</script>
+{% endblock %}
+""",
+
+    "change_password.html": """
+{% extends "base.html" %}
+{% block title %}Change password · Library Queue System{% endblock %}
+{% block content %}
+<div class="auth single">
+  <div class="auth-form">
+    <h2>Change password</h2>
+    <p class="muted">Choose a new password for your account.</p>
+    <form method="post">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <label for="current_password">Current password</label>
+      <input id="current_password" type="password" name="current_password" autocomplete="current-password" required autofocus>
+      <label for="new_password">New password</label>
+      <input id="new_password" type="password" name="new_password" minlength="8" maxlength="128" autocomplete="new-password"
+             pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{8,128}"
+             title="At least 8 characters, with an uppercase letter, a lowercase letter, a number and a special character." required>
+      <div class="hint">At least 8 characters, including an uppercase letter, a lowercase letter, a number and a special character.</div>
+      <label for="confirm_password">Confirm new password</label>
+      <input id="confirm_password" type="password" name="confirm_password" maxlength="128" autocomplete="new-password" required>
+      <div style="margin-top:22px"><button class="btn block">Update password</button></div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    var p = document.getElementById('new_password');
     var c = document.getElementById('confirm_password');
     function check() {
       c.setCustomValidity(c.value && c.value !== p.value ? 'Passwords do not match.' : '');
@@ -1930,7 +2186,7 @@ TEMPLATES = {
   <div class="callout" style="margin-top:16px">
     <b>Reserve</b> asks the library to hold a copy for you at the desk for {{ hold_hours }} hours once one is free.
     <b>Join borrow queue</b> places you in line for the next copy when you are at the library.
-    Reservations are served before ordinary borrowing.
+    Reservations are served before ordinary borrowing. You may hold up to {{ max_loans }} books at once.
   </div>
   {% endif %}
 </div>
@@ -1964,6 +2220,12 @@ TEMPLATES = {
 <div class="page-head">
   <h1>My Queue</h1>
   <p>Your place in line, your reservations and the books you currently have on loan.</p>
+</div>
+
+<div class="callout" style="margin-bottom:24px">
+  Active loans: <b>{{ active_loans }} / {{ max_loans }}</b>.
+  Unpaid fines: <b>₱{{ unpaid }}</b> (₱{{ fine_per_day }} per day overdue;
+  borrowing is blocked above ₱{{ max_fine }}). Pay fines at the service desk.
 </div>
 
 <div class="card">
@@ -2023,32 +2285,42 @@ TEMPLATES = {
 
 <div class="card">
   <div class="card-head"><div><h2>Loans</h2>
-    <p>To return a book, join the return queue and bring it to the desk.</p></div></div>
+    <p>To return a book, join the return queue and bring it to the desk. A loan can be renewed {{ max_renewals }} time(s) unless it is overdue or reserved by someone else.</p></div></div>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Fine</th><th>Status</th><th></th></tr></thead>
     <tbody>
       {% for t in transactions %}
       <tr>
         <td data-label="Book">{{ t.title }}</td>
         <td data-label="Borrowed" class="muted">{{ t.borrow_date }}</td>
-        <td data-label="Due" class="muted">{{ t.due_date }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}{% if t.renewals %}<span class="muted">renewed {{ t.renewals }}×</span>{% endif %}</td>
+        <td data-label="Fine">{% set f = fine_for(t.due_date, t.return_date) %}
+          {% if f %}₱{{ f }}{% if t.fine_paid %} <span class="muted">paid</span>{% endif %}{% else %}—{% endif %}</td>
         <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
         <td data-label="">
           {% if t.status in ('borrowed', 'overdue') %}
-          <form method="post" action="{{ url_for('queue_join') }}">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-            <input type="hidden" name="action" value="return">
-            <input type="hidden" name="transaction_id" value="{{ t.id }}">
-            <button class="btn small">Join return queue</button>
-          </form>
+          <div class="row">
+            <form method="post" action="{{ url_for('queue_join') }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="action" value="return">
+              <input type="hidden" name="transaction_id" value="{{ t.id }}">
+              <button class="btn small">Join return queue</button>
+            </form>
+            {% if t.status == 'borrowed' and t.renewals < max_renewals %}
+            <form method="post" action="{{ url_for('renew_loan', tx_id=t.id) }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ghost">Renew</button>
+            </form>
+            {% endif %}
+          </div>
           {% else %}
             <span class="muted">Returned {{ t.return_date or '' }}</span>
           {% endif %}
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="empty"><b>No loans yet</b>Books you borrow will be listed here.</td></tr>
+      <tr><td colspan="6" class="empty"><b>No loans yet</b>Books you borrow will be listed here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -2150,6 +2422,38 @@ TEMPLATES = {
       </tr>
       {% else %}
       <tr><td colspan="5" class="empty"><b>No active reservations</b>New reservations will appear here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Fines</h2>
+    <p>₱{{ fine_per_day }} per day overdue. Collect payment, then mark it paid once the book is returned.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Due</th><th>Fine</th><th></th></tr></thead>
+    <tbody>
+      {% for f in fines %}
+      <tr>
+        <td data-label="Student">{{ f.full_name }}<span class="muted">{{ f.student_id or 'No student ID' }}</span></td>
+        <td data-label="Book">{{ f.title }}</td>
+        <td data-label="Due" class="muted">{{ f.due_date }}</td>
+        <td data-label="Fine"><b>₱{{ f.fine }}</b>
+          <span class="muted">{{ 'still on loan, growing' if not f.return_date else 'returned ' ~ f.return_date }}</span></td>
+        <td data-label="">
+          {% if f.return_date %}
+          <form method="post" action="{{ url_for('mark_fine_paid', tx_id=f.id) }}"
+                data-confirm="Mark this ₱{{ f.fine }} fine as paid?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small ok">Mark paid</button>
+          </form>
+          {% else %}<span class="muted">Return first</span>{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty"><b>No unpaid fines</b>Overdue fines will appear here.</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -2274,7 +2578,7 @@ TEMPLATES = {
 {% block content %}
 <div class="page-head">
   <h1>Users</h1>
-  <p>Set the role for each account or delete accounts. You cannot change or delete your own account. Students register themselves; promote a user to librarian or admin here.</p>
+  <p>Set the role for each account, reset a forgotten password or delete accounts. You cannot change or delete your own account here. Students register themselves; promote a user to librarian or admin here.</p>
 </div>
 <div class="card">
   <div class="table-wrap">
@@ -2301,6 +2605,11 @@ TEMPLATES = {
                   {% endfor %}
                 </select>
                 <button class="btn small">Save</button>
+              </form>
+              <form method="post" action="{{ url_for('admin_user_reset_password', user_id=u.id) }}"
+                    data-confirm="Reset the password for “{{ u.username }}”? A temporary password will be shown once.">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button class="btn small ghost">Reset password</button>
               </form>
               <form method="post" action="{{ url_for('admin_user_delete', user_id=u.id) }}"
                     data-confirm="Delete the account “{{ u.username }}”? This permanently removes the user, their reservations, queue entries and loan history. This cannot be undone.">

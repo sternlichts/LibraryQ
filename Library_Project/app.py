@@ -13,7 +13,7 @@ Features
   * Virtual first-come-first-served queue for BORROW and RETURN transactions
   * Librarian dashboard: live queue monitor, serve / cancel entries,
     confirm reservations, overdue tracking, recent activity
-  * Admin panel: manage books and user roles
+  * Admin panel: manage books, user roles, and delete accounts
 
 Run:
     pip install flask
@@ -496,12 +496,15 @@ def purge_demo_accounts(conn):
 
 
 def bootstrap_admin(conn):
-    """Make sure the administrator account exists.
+    """Create the first administrator when the database has no admin at all.
 
     Credentials come from ADMIN_USERNAME / ADMIN_PASSWORD when set, otherwise
-    from DEFAULT_ADMIN_USERNAME / DEFAULT_ADMIN_PASSWORD. An existing account
-    is never overwritten, so a password changed later is kept.
+    from DEFAULT_ADMIN_USERNAME / DEFAULT_ADMIN_PASSWORD. Once any admin exists
+    this does nothing, so an account an admin deletes is never re-created and
+    a password changed later is never overwritten.
     """
+    if conn.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
+        return
     username = (os.environ.get("ADMIN_USERNAME") or DEFAULT_ADMIN_USERNAME).strip()
     password = os.environ.get("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
     if len(password) < 8:
@@ -1345,6 +1348,60 @@ def admin_users():
                      AND t.status IN ('borrowed','overdue')) AS on_loan
            FROM users u ORDER BY u.role, u.full_name""").fetchall()
     return render_template("admin_users.html", users=rows)
+
+
+@app.post("/admin/users/<int:user_id>/delete")
+@role_required("admin")
+def admin_user_delete(user_id):
+    """Permanently delete an account (admin only).
+
+    Blocked for your own account and for users who still have books on loan.
+    Copies held for the user's 'ready' reservations go back on the shelf, and
+    their reservations, queue entries and returned-loan history are removed.
+    """
+    if user_id == session["user_id"]:
+        flash("You cannot delete your own account.", "error")
+        return redirect(url_for("admin_users"))
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        user = db.execute("SELECT id, username FROM users WHERE id=?",
+                          (user_id,)).fetchone()
+        if user is None:
+            db.rollback()
+            flash("User not found.", "error")
+            return redirect(url_for("admin_users"))
+        on_loan = db.execute(
+            "SELECT COUNT(*) AS c FROM transactions WHERE user_id=? "
+            "AND status IN ('borrowed','overdue')", (user_id,)).fetchone()["c"]
+        if on_loan:
+            db.rollback()
+            flash(f"“{user['username']}” still has {on_loan} book(s) on loan. "
+                  "Process their return before deleting the account.", "error")
+            return redirect(url_for("admin_users"))
+
+        # A 'ready' reservation holds a copy off the shelf: give it back.
+        held_books = set()
+        for r in db.execute("SELECT book_id FROM reservations "
+                            "WHERE user_id=? AND status='ready'",
+                            (user_id,)).fetchall():
+            db.execute(
+                "UPDATE books SET available_copies=MIN(total_copies,available_copies+1) "
+                "WHERE id=?", (r["book_id"],))
+            held_books.add(r["book_id"])
+        # Keep the audit trail of who served what, minus the deleted person.
+        db.execute("UPDATE queue_entries SET served_by=NULL WHERE served_by=?",
+                   (user_id,))
+        db.execute("DELETE FROM transactions WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE id=?", (user_id,))  # cascades holds/queue
+        for book_id in held_books:
+            allocate_reservations(db, book_id)
+        db.commit()
+        flash(f"Account “{user['username']}” was deleted.", "info")
+    except Exception:
+        db.rollback()
+        raise
+    return redirect(url_for("admin_users"))
 
 
 # --------------------------------------------------------------------------
@@ -2217,7 +2274,7 @@ TEMPLATES = {
 {% block content %}
 <div class="page-head">
   <h1>Users</h1>
-  <p>Set the role for each account. You cannot change your own role. Students register themselves; promote a user to librarian or admin here.</p>
+  <p>Set the role for each account or delete accounts. You cannot change or delete your own account. Students register themselves; promote a user to librarian or admin here.</p>
 </div>
 <div class="card">
   <div class="table-wrap">
@@ -2234,16 +2291,24 @@ TEMPLATES = {
           {% if u.id == session.get('user_id') %}
             <span class="tag pending">{{ u.role }}</span>
           {% else %}
-            <form method="post" class="row">
-              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-              <input type="hidden" name="user_id" value="{{ u.id }}">
-              <select name="role" style="width:auto" aria-label="Role for {{ u.full_name }}">
-                {% for role in ['student', 'librarian', 'admin'] %}
-                <option value="{{ role }}" {{ 'selected' if u.role == role }}>{{ role|capitalize }}</option>
-                {% endfor %}
-              </select>
-              <button class="btn small">Save</button>
-            </form>
+            <div class="row">
+              <form method="post" class="row">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="user_id" value="{{ u.id }}">
+                <select name="role" style="width:auto" aria-label="Role for {{ u.full_name }}">
+                  {% for role in ['student', 'librarian', 'admin'] %}
+                  <option value="{{ role }}" {{ 'selected' if u.role == role }}>{{ role|capitalize }}</option>
+                  {% endfor %}
+                </select>
+                <button class="btn small">Save</button>
+              </form>
+              <form method="post" action="{{ url_for('admin_user_delete', user_id=u.id) }}"
+                    data-confirm="Delete the account “{{ u.username }}”? This permanently removes the user, their reservations, queue entries and loan history. This cannot be undone.">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button class="btn small danger" {{ 'disabled' if u.on_loan }}
+                        {% if u.on_loan %}title="Has books on loan. Process their return first."{% endif %}>Delete</button>
+              </form>
+            </div>
           {% endif %}
         </td>
       </tr>

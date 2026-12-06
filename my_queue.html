@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}My Queue · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>My Queue</h1>
+  <p>Your place in line, your reservations and the books you currently have on loan.</p>
+</div>
+
+<div class="callout" style="margin-bottom:24px">
+  Active loans: <b>{{ active_loans }} / {{ max_loans }}</b>.
+  Unpaid fines: <b>₱{{ unpaid }}</b> (₱{{ fine_per_day }} per day overdue;
+  borrowing is blocked above ₱{{ max_fine }}). Pay fines at the service desk.
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>Current queue requests</h2>
+    <p>{{ queue_len }} student(s) are waiting in total. Each book has its own borrow line; all returns share one line.</p></div>
+    <a class="btn small ghost" href="{{ url_for('books') }}">Browse catalogue</a>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Position</th><th>Request</th><th>Book</th><th>Joined</th><th></th></tr></thead>
+    <tbody>
+      {% for e in my_entries %}
+      <tr>
+        <td data-label="Position"><b style="font-family:var(--serif);font-size:20px">{{ e.position }}</b>
+            <span class="muted">{{ 'in this book’s line' if e.action == 'borrow' else 'in the return line' }} · est. wait {{ e.eta }}</span></td>
+        <td data-label="Request"><span class="tag {{ 'borrowed' if e.action == 'borrow' else 'returned' }}">{{ e.action }}</span></td>
+        <td data-label="Book">{{ e.title or '—' }}<span class="muted">{{ e.waiting_reason }}</span></td>
+        <td data-label="Joined" class="muted">{{ e.created_at.replace('T', ' ') }}</td>
+        <td data-label="">
+          <form method="post" action="{{ url_for('queue_cancel', entry_id=e.id) }}"
+                data-confirm="Leave this queue? You will lose your place.">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small danger">Leave queue</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty"><b>You are not in any queue</b>Open a catalogue record to reserve a book or join its borrow queue.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Reservations</h2>
+    <p>Collect a book marked “ready” from the desk before its deadline. You can cancel a reservation you no longer need.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Book</th><th>Placed</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for r in reservations %}
+      <tr>
+        <td data-label="Book">{{ r.title }}<span class="muted">{{ r.author }}</span></td>
+        <td data-label="Placed" class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td data-label="Status"><span class="tag {{ r.status }}">{{ r.status }}</span>
+            {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
+        <td data-label="">
+          {% if r.status in ('pending', 'ready') %}
+          <form method="post" action="{{ url_for('reservation_cancel', res_id=r.id) }}"
+                data-confirm="Cancel this reservation?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small danger">Cancel reservation</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="empty"><b>No reservations</b>Reservations you place will appear here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Loans</h2>
+    <p>To return a book, join the return queue and bring it to the desk. A loan can be renewed {{ max_renewals }} time(s) unless it is overdue or reserved by someone else.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Fine</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for t in transactions %}
+      <tr>
+        <td data-label="Book">{{ t.title }}</td>
+        <td data-label="Borrowed" class="muted">{{ t.borrow_date }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}{% if t.renewals %}<span class="muted">renewed {{ t.renewals }}×</span>{% endif %}</td>
+        <td data-label="Fine">
+          {% if t.fine_waived %}<span class="muted">₱{{ t.fine_amount }} waived</span>
+          {% else %}{% set f = loan_fine(t) %}
+          {% if f %}₱{{ f }}{% if t.fine_paid %} <span class="muted">paid</span>{% endif %}{% else %}—{% endif %}{% endif %}</td>
+        <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+        <td data-label="">
+          {% if t.status in ('borrowed', 'overdue') %}
+          <div class="row">
+            <form method="post" action="{{ url_for('queue_join') }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="action" value="return">
+              <input type="hidden" name="transaction_id" value="{{ t.id }}">
+              <button class="btn small">Join return queue</button>
+            </form>
+            {% if t.status == 'borrowed' and t.renewals < max_renewals %}
+            <form method="post" action="{{ url_for('renew_loan', tx_id=t.id) }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ghost">Renew</button>
+            </form>
+            {% endif %}
+          </div>
+          {% else %}
+            <span class="muted">Returned {{ t.return_date or '' }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty"><b>No loans yet</b>Books you borrow will be listed here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

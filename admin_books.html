@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% from "_pager.html" import pager %}
+{% block title %}Manage books · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Manage books</h1>
+  <p>Add new titles and keep the inventory up to date.</p>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Add a book</h2><p>Title and author are required.</p></div></div>
+  <form method="post">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <div class="form-grid">
+      <div><label for="title">Title *</label><input id="title" name="title" maxlength="200" value="{{ form.get('title') or '' }}" required></div>
+      <div><label for="author">Author *</label><input id="author" name="author" maxlength="200" value="{{ form.get('author') or '' }}" required></div>
+      <div><label for="isbn">ISBN</label><input id="isbn" name="isbn" maxlength="32" value="{{ form.get('isbn') or '' }}"></div>
+      <div><label for="category">Category</label><input id="category" name="category" maxlength="100" value="{{ form.get('category') or '' }}"></div>
+      <div><label for="copies">Copies</label>
+        <input id="copies" type="number" name="total_copies" value="{{ form.get('total_copies') or 1 }}" min="1" max="10000"></div>
+      <div><button class="btn block">Add book</button></div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Inventory</h2><p>{{ pg.total }} title(s) in the library.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Title</th><th>Category</th><th>ISBN</th><th>Available</th><th></th></tr></thead>
+    <tbody>
+      {% for b in books %}
+      <tr>
+        <td class="primary" data-label="Title"><b>{{ b.title }}</b><span class="muted">{{ b.author }}</span></td>
+        <td data-label="Category">{{ b.category or '—' }}</td>
+        <td data-label="ISBN" class="muted">{{ b.isbn or '—' }}</td>
+        <td data-label="Available"><span class="tag {{ 'done' if b.available_copies > 0 else 'cancelled' }}">{{ b.available_copies }} / {{ b.total_copies }}</span></td>
+        <td data-label="">
+          <div class="row">
+            <a class="btn small ghost" href="{{ url_for('admin_book_edit', book_id=b.id) }}">Edit</a>
+            <form method="post" action="{{ url_for('admin_book_delete', book_id=b.id) }}"
+                  data-confirm="Delete “{{ b.title }}”? This cannot be undone.">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Delete</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty"><b>The inventory is empty</b>Add the first title using the form above.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ pager('admin_books', pg) }}
+</div>
+{% endblock %}

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Library Queue System{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&family=Source+Serif+4:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+{% block head %}{% endblock %}
+</head>
+<body>
+{% set ep = request.endpoint %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('home') }}">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5C4 4.7 4.7 4 5.5 4H11v15H5.5A1.5 1.5 0 0 0 4 20.5z"/><path d="M20 5.5c0-.8-.7-1.5-1.5-1.5H13v15h5.5a1.5 1.5 0 0 1 1.5 1.5z"/></svg>
+      </span>
+      <span class="brand-text"><b>Library Queue System</b><span>Book reservations and borrowing</span></span>
+    </a>
+    <nav aria-label="Main">
+    {% if session.get('user_id') %}
+      <a href="{{ url_for('books') }}" class="{{ 'active' if ep in ('books','book_detail') }}">Catalogue</a>
+      {% if session.get('role') == 'student' %}
+        <a href="{{ url_for('my_queue') }}" class="{{ 'active' if ep == 'my_queue' }}">My Queue</a>
+      {% endif %}
+      {% if session.get('role') in ('librarian','admin') %}
+        <a href="{{ url_for('librarian_dashboard') }}" class="{{ 'active' if ep == 'librarian_dashboard' }}">Service Desk</a>
+        <a href="{{ url_for('librarian_desk') }}" class="{{ 'active' if ep == 'librarian_desk' }}">Issue &amp; Return</a>
+        <a href="{{ url_for('reports') }}" class="{{ 'active' if ep == 'reports' }}">Reports</a>
+      {% endif %}
+      {% if session.get('role') == 'admin' %}
+        <a href="{{ url_for('admin_books') }}" class="{{ 'active' if ep in ('admin_books','admin_book_edit') }}">Manage Books</a>
+        <a href="{{ url_for('admin_users') }}" class="{{ 'active' if ep == 'admin_users' }}">Users</a>
+        <a href="{{ url_for('admin_audit') }}" class="{{ 'active' if ep == 'admin_audit' }}">Audit Log</a>
+      {% endif %}
+      <a href="{{ url_for('notifications') }}" class="{{ 'active' if ep == 'notifications' }}">Notifications{% if unread_count %}<span class="badge" aria-label="{{ unread_count }} unread">{{ unread_count }}</span>{% endif %}</a>
+    {% else %}
+      <a href="{{ url_for('login') }}" class="{{ 'active' if ep == 'login' }}">Sign in</a>
+      <a href="{{ url_for('register') }}" class="{{ 'active' if ep == 'register' }}">Register</a>
+    {% endif %}
+    </nav>
+    {% if session.get('user_id') %}
+    <div class="user-box">
+      <div class="user-meta"><b>{{ session.get('full_name') }}</b><span>{{ session.get('role') }}</span></div>
+      <a class="btn small ghost" href="{{ url_for('change_password') }}">Password</a>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <button class="btn small ghost">Sign out</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</header>
+<main>
+  {% with msgs = get_flashed_messages(with_categories=true) %}
+    {% if msgs %}
+      <ul class="flash" role="status">
+        {% for category, msg in msgs %}
+        <li class="{{ category }}">
+          <span class="msg">{{ msg }}</span>
+          <button type="button" aria-label="Dismiss" onclick="this.parentNode.remove()">&times;</button>
+        </li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer>Loans are for {{ loan_days }} days. Reserved books are held for {{ hold_hours }} hours once a copy is ready. Overdue books are fined ₱{{ fine_per_day }} per day. All times are Philippine time (UTC+8).</footer>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

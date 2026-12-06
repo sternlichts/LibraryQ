@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% from "_pager.html" import pager %}
+{% block title %}Catalogue · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Library catalogue</h1>
+  <p>Search by title, author, ISBN or category. Open a record to reserve a book or join its borrow queue.</p>
+</div>
+<div class="card">
+  <form class="search" method="get" role="search">
+    <input name="q" value="{{ q or '' }}" maxlength="100" aria-label="Search the catalogue"
+           placeholder="Title, author, ISBN or category">
+    <button class="btn">Search</button>
+    {% if q %}<a class="btn ghost" href="{{ url_for('books') }}">Clear</a>{% endif %}
+  </form>
+  <p class="muted" style="margin:14px 0 4px">
+    {% if q %}{{ pg.total }} result(s) for “{{ q }}”.{% else %}{{ pg.total }} title(s) in the catalogue.{% endif %}
+  </p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Title</th><th>Category</th><th>ISBN</th><th>Availability</th><th>Holds</th><th></th></tr></thead>
+    <tbody>
+      {% for b in books %}
+      {% set pct = ((b.available_copies / b.total_copies) * 100)|round|int %}
+      <tr>
+        <td class="primary" data-label="Title"><a class="title-link" href="{{ url_for('book_detail', book_id=b.id) }}">{{ b.title }}</a>
+            <span class="muted">{{ b.author }}</span></td>
+        <td data-label="Category">{{ b.category or '—' }}</td>
+        <td data-label="ISBN" class="muted">{{ b.isbn or '—' }}</td>
+        <td data-label="Availability" style="min-width:160px">
+          {% if b.available_copies > 0 %}{{ b.available_copies }} of {{ b.total_copies }} available{% else %}All copies on loan{% endif %}
+          <div class="meter {{ 'none' if b.available_copies == 0 else ('low' if pct < 35) }}"><i style="width:{{ pct }}%"></i></div>
+        </td>
+        <td data-label="Holds">{{ b.pending_reservations }}</td>
+        <td data-label=""><a class="btn small ghost" href="{{ url_for('book_detail', book_id=b.id) }}">View record</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty"><b>No matching titles</b>Try a shorter keyword or check the spelling.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ pager('books', pg, {'q': q} if q else {}) }}
+</div>
+{% endblock %}

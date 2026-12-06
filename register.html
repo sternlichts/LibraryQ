@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Register · Library Queue System{% endblock %}
+{% block content %}
+<div class="auth single">
+  <div class="auth-form">
+    <h2>Student registration</h2>
+    <p class="muted">Fields marked * are required. Accounts created here are student accounts.</p>
+    <form method="post">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <label for="full_name">Full name *</label>
+      <input id="full_name" name="full_name" maxlength="100"
+             pattern="[A-Za-zÀ-ÖØ-öø-ÿ]+( [A-Za-zÀ-ÖØ-öø-ÿ]+)*"
+             title="Letters and spaces only. No numbers or symbols." required autofocus>
+      <div class="hint">Letters and spaces only. No numbers or symbols.</div>
+      <label for="username">Username *</label>
+      <input id="username" name="username" minlength="3" maxlength="30" pattern="[A-Za-z]{3,30}" title="Use 3–30 letters only; no numbers or symbols." required>
+      <div class="hint">3–30 letters only. No numbers, spaces or symbols.</div>
+      <label for="password">Password *</label>
+      <input id="password" type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password"
+             pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{8,128}"
+             title="At least 8 characters, with an uppercase letter, a lowercase letter, a number and a special character." required>
+      <div class="hint">At least 8 characters, including an uppercase letter, a lowercase letter, a number and a special character.</div>
+      <label for="confirm_password">Confirm password *</label>
+      <input id="confirm_password" type="password" name="confirm_password" maxlength="128" autocomplete="new-password" required>
+      <label for="student_id">Student ID</label>
+      <input id="student_id" name="student_id" maxlength="30"
+             pattern="[0-9]+(-[0-9]+)*" title="Numbers and dashes only, for example 2021-00123."
+             placeholder="e.g. 2021-00123">
+      <div class="hint">Numbers and dashes only. No letters, spaces or other symbols.</div>
+      <div style="margin-top:22px"><button class="btn block">Create account</button></div>
+    </form>
+    <p class="muted" style="margin-top:18px">Already registered? <a href="{{ url_for('login') }}">Sign in</a></p>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    var p = document.getElementById('password');
+    var c = document.getElementById('confirm_password');
+    function check() {
+      c.setCustomValidity(c.value && c.value !== p.value ? 'Passwords do not match.' : '');
+    }
+    p.addEventListener('input', check);
+    c.addEventListener('input', check);
+
+    // Remove disallowed characters as the user types or pastes.
+    function restrict(id, pattern) {
+      var el = document.getElementById(id);
+      el.addEventListener('input', function () {
+        var cleaned = el.value.replace(pattern, '');
+        if (cleaned !== el.value) el.value = cleaned;
+      });
+    }
+    restrict('full_name', /[^A-Za-zÀ-ÖØ-öø-ÿ ]/g);  // letters and spaces
+    restrict('username', /[^A-Za-z]/g);              // letters only
+    restrict('student_id', /[^0-9-]/g);              // digits and dashes
+  })();
+</script>
+{% endblock %}

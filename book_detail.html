@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}{{ book.title }} · Library Queue System{% endblock %}
+{% block content %}
+<div class="crumbs"><a href="{{ url_for('books') }}">Catalogue</a> / {{ book.title }}</div>
+<div class="page-head">
+  <h1>{{ book.title }}</h1>
+  <div class="detail-meta">
+    <span>{{ book.author }}</span>
+    {% if book.category %}<span>{{ book.category }}</span>{% endif %}
+    <span>ISBN {{ book.isbn or 'not listed' }}</span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="grid">
+    <div class="stat {{ 'green' if book.available_copies > 0 else 'red' }}"><b>{{ book.available_copies }} / {{ book.total_copies }}</b><span class="lbl">Copies available</span></div>
+    <div class="stat plum"><b>{{ pending_reservations }}</b><span class="lbl">Active holds</span></div>
+    <div class="stat amber"><b>{{ queue_len }}</b><span class="lbl">In borrow queue</span></div>
+  </div>
+
+  {% if session.get('role') == 'student' %}
+  <h3>Request this book</h3>
+  <div class="row actions">
+    <form method="post" action="{{ url_for('reserve', book_id=book.id) }}">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <button class="btn">Reserve this book</button>
+    </form>
+    <form method="post" action="{{ url_for('queue_join') }}">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="action" value="borrow">
+      <input type="hidden" name="book_id" value="{{ book.id }}">
+      <button class="btn ghost">Join borrow queue</button>
+    </form>
+    <a class="btn ghost" href="{{ url_for('books') }}">Back to catalogue</a>
+  </div>
+  <div class="callout" style="margin-top:16px">
+    <b>Reserve</b> asks the library to hold a copy for you at the desk for {{ hold_hours }} hours once one is free.
+    <b>Join borrow queue</b> places you in line for the next copy when you are at the library.
+    Reservations are served before ordinary borrowing. You may hold up to {{ max_loans }} books at once.
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>Borrow queue for this book</h2>
+    <p>Students waiting for a copy, in order.</p></div>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th style="width:80px">Place</th><th>Student</th><th>Joined</th></tr></thead>
+    <tbody>
+      {% for q in queue %}
+      <tr><td data-label="Place"><b>{{ loop.index }}</b></td><td data-label="Student">{{ q.full_name }}</td>
+          <td data-label="Joined" class="muted">{{ q.created_at.replace('T', ' ') }}</td></tr>
+      {% else %}
+      <tr><td colspan="3" class="empty"><b>No one is waiting</b>This book has no borrow queue at the moment.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

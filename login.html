@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Sign in · Library Queue System{% endblock %}
+{% block content %}
+<div class="auth">
+  <div class="auth-side">
+    <h1>Library queue and reservation service</h1>
+    <p>Reserve books, join the borrow or return queue and follow your place in line without waiting at the desk.</p>
+    <dl>
+      <dt>Reservations</dt>
+      <dd>A reserved copy is held for you for {{ hold_hours }} hours once it is ready.</dd>
+      <dt>Queue position</dt>
+      <dd>See where you stand and an estimate of the wait.</dd>
+      <dt>Fair service</dt>
+      <dd>Requests are served in the order they were made.</dd>
+    </dl>
+  </div>
+  <div class="auth-form">
+    <h2>Sign in</h2>
+    <p class="muted">Use your library account. After 3 failed attempts, sign-in is locked for a few minutes.</p>
+    <form method="post" id="login-form">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" type="password" name="password" autocomplete="current-password" required>
+      <div style="margin-top:22px"><button class="btn block">Sign in</button></div>
+    </form>
+    <p class="muted" style="margin-top:18px">New student? <a href="{{ url_for('register') }}">Create an account</a></p>
+  </div>
+</div>
+{% endblock %}

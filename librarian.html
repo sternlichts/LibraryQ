@@ -1,0 +1,162 @@
+{% extends "base.html" %}
+{% block title %}Service Desk · Library Queue System{% endblock %}
+{% block head %}<meta http-equiv="refresh" content="{{ refresh_seconds }}">{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Service desk</h1>
+  <p>Live view of the queue, reservations and loans. This page refreshes every {{ refresh_seconds }} seconds. To issue or return a book for a walk-in student, use <a href="{{ url_for('librarian_desk') }}">Issue &amp; Return</a>.</p>
+</div>
+
+<div class="grid" style="margin-bottom:24px">
+  <div class="stat"><b>{{ stats.titles }}</b><span class="lbl">Titles</span></div>
+  <div class="stat green"><b>{{ stats.available }}</b><span class="lbl">Copies on shelf</span></div>
+  <div class="stat plum"><b>{{ stats.borrowed }}</b><span class="lbl">Books on loan</span></div>
+  <div class="stat {{ 'red' if stats.overdue else 'green' }}"><b>{{ stats.overdue }}</b><span class="lbl">Overdue</span></div>
+  <div class="stat amber"><b>{{ stats.waiting }}</b><span class="lbl">Waiting in queue</span></div>
+  <div class="stat"><b>{{ stats.reservations }}</b><span class="lbl">Active reservations</span></div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>Queue monitor</h2>
+    <p>Serve the oldest request first. Wait times are estimates.</p></div>
+    <div class="seg" aria-label="Filter queue">
+      <a class="{{ 'on' if queue_filter == 'all' }}" href="{{ url_for('librarian_dashboard', filter='all') }}">All</a>
+      <a class="{{ 'on' if queue_filter == 'borrow' }}" href="{{ url_for('librarian_dashboard', filter='borrow') }}">Borrow</a>
+      <a class="{{ 'on' if queue_filter == 'return' }}" href="{{ url_for('librarian_dashboard', filter='return') }}">Return</a>
+    </div>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Place</th><th>Student</th><th>Request</th><th>Book</th><th>Waiting</th><th>Note</th><th></th></tr></thead>
+    <tbody>
+      {% for q in queue %}
+      <tr>
+        <td data-label="Place"><b style="font-family:var(--serif);font-size:18px">{{ q.position }}</b><span class="muted">{{ 'per book' if q.action == 'borrow' else 'returns' }}</span></td>
+        <td data-label="Student">{{ q.full_name }}<span class="muted">{{ q.student_id or 'No student ID' }}</span></td>
+        <td data-label="Request"><span class="tag {{ 'borrowed' if q.action == 'borrow' else 'returned' }}">{{ q.action }}</span></td>
+        <td data-label="Book">{{ q.title or '—' }}</td>
+        <td data-label="Waiting">{{ q.waiting_for }}<span class="muted">est. {{ q.eta }}</span></td>
+        <td data-label="Note" class="muted" style="max-width:200px">{{ q.waiting_reason }}</td>
+        <td data-label="">
+          <div class="row">
+            <form method="post" action="{{ url_for('serve_queue', entry_id=q.id) }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok">Serve</button>
+            </form>
+            <form method="post" action="{{ url_for('queue_cancel', entry_id=q.id) }}"
+                  data-confirm="Remove this student from the queue?">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Remove</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="empty"><b>The queue is empty</b>No one is waiting at the moment.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Reservations</h2>
+    <p>Books marked “ready” are on hold at the desk. Issue them when the student arrives.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Placed</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for r in reservations %}
+      <tr>
+        <td data-label="Student">{{ r.full_name }}<span class="muted">{{ r.student_id or 'No student ID' }}</span></td>
+        <td data-label="Book">{{ r.title }}</td>
+        <td data-label="Placed" class="muted">{{ r.created_at.replace('T', ' ') }}</td>
+        <td data-label="Status"><span class="tag {{ r.status }}">{{ r.status }}</span>
+            {% if r.expires_at and r.status == 'ready' %}<span class="muted">Collect by {{ r.expires_at.replace('T', ' ') }}</span>{% endif %}</td>
+        <td data-label="">
+          <div class="row">
+            <form method="post" action="{{ url_for('handle_reservation', res_id=r.id, decision='fulfill') }}">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok" {{ 'disabled' if r.status != 'ready' }}>Issue book</button>
+            </form>
+            <form method="post" action="{{ url_for('handle_reservation', res_id=r.id, decision='cancel') }}"
+                  data-confirm="Cancel this reservation?">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small danger">Cancel</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty"><b>No active reservations</b>New reservations will appear here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Fines</h2>
+    <p>₱{{ fine_per_day }} per day overdue. Collect payment, then mark it paid once the book is returned. Fines are fixed when the book is returned. Only an admin can waive a fine.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Due</th><th>Fine</th><th></th></tr></thead>
+    <tbody>
+      {% for f in fines %}
+      <tr>
+        <td data-label="Student">{{ f.full_name }}<span class="muted">{{ f.student_id or 'No student ID' }}</span></td>
+        <td data-label="Book">{{ f.title }}</td>
+        <td data-label="Due" class="muted">{{ f.due_date }}</td>
+        <td data-label="Fine"><b>₱{{ f.fine }}</b>
+          <span class="muted">{{ 'still on loan, growing' if not f.return_date else 'returned ' ~ f.return_date }}</span></td>
+        <td data-label="">
+          {% if f.return_date %}
+          <div class="row">
+            <form method="post" action="{{ url_for('mark_fine_paid', tx_id=f.id) }}"
+                  data-confirm="Mark this ₱{{ f.fine }} fine as paid?">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ok">Mark paid</button>
+            </form>
+            {% if session.get('role') == 'admin' %}
+            <form method="post" action="{{ url_for('waive_fine', tx_id=f.id) }}"
+                  data-confirm="Waive this ₱{{ f.fine }} fine? The student will no longer owe it.">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+              <button class="btn small ghost">Waive</button>
+            </form>
+            {% endif %}
+          </div>
+          {% else %}<span class="muted">Return first</span>{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty"><b>No unpaid fines</b>Overdue fines will appear here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Recent transactions</h2><p>The latest 15 loans.</p></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Borrowed</th><th>Due</th><th>Returned</th><th>Status</th></tr></thead>
+    <tbody>
+      {% for t in recent %}
+      <tr>
+        <td data-label="Student">{{ t.full_name }}</td>
+        <td data-label="Book">{{ t.title }}</td>
+        <td data-label="Borrowed" class="muted">{{ t.borrow_date }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}</td>
+        <td data-label="Returned" class="muted">{{ t.return_date or '—' }}</td>
+        <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty"><b>No transactions yet</b>Loans will be recorded here.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

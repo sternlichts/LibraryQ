@@ -1,0 +1,9 @@
+{% macro pager(endpoint, pg, args={}) %}
+{% if pg.pages > 1 %}
+<div class="pager" role="navigation" aria-label="Pages">
+  {% if pg.page > 1 %}<a class="btn small ghost" href="{{ url_for(endpoint, page=pg.page - 1, **args) }}">Previous</a>{% endif %}
+  <span class="muted">Page {{ pg.page }} of {{ pg.pages }} · {{ pg.total }} total</span>
+  {% if pg.page < pg.pages %}<a class="btn small ghost" href="{{ url_for(endpoint, page=pg.page + 1, **args) }}">Next</a>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}

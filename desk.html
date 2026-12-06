@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Issue &amp; Return · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Issue &amp; return</h1>
+  <p>Check a book out to a student at the desk, or check a returned book back in, without the student joining the queue. This page does not auto-refresh, so what you type is kept.</p>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Issue a book</h2>
+    <p>Enter the student’s username or student ID. The usual limits (loan limit, unpaid fines, reservations and queue order) still apply.</p></div></div>
+  <form method="post" action="{{ url_for('desk_issue') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <div class="form-grid">
+      <div><label for="student">Student username or ID *</label>
+        <input id="student" name="student" maxlength="60" autocomplete="off" required></div>
+      <div><label for="book_id">Book *</label>
+        <select id="book_id" name="book_id" required>
+          <option value="">Choose a book…</option>
+          {% for b in book_list %}
+          <option value="{{ b.id }}" {{ 'disabled' if b.available_copies < 1 }}>{{ b.title }} — {{ b.author }} ({{ b.available_copies }} available)</option>
+          {% endfor %}
+        </select></div>
+      <div><button class="btn block">Issue book</button></div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-head"><div><h2>Active loans</h2>
+    <p>Search by student name, username, student ID or book title, then check the book in.</p></div></div>
+  <form class="search" method="get" role="search">
+    <input name="loan_q" value="{{ q or '' }}" maxlength="100" aria-label="Search active loans"
+           placeholder="Student or book">
+    <button class="btn">Search</button>
+    {% if q %}<a class="btn ghost" href="{{ url_for('librarian_desk') }}">Clear</a>{% endif %}
+  </form>
+  <p class="muted" style="margin:14px 0 4px">Showing up to 50 loans, earliest due date first.</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Student</th><th>Book</th><th>Due</th><th>Fine now</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for t in loans %}
+      <tr>
+        <td data-label="Student">{{ t.full_name }}<span class="muted">{{ t.username }}{% if t.student_id %} · {{ t.student_id }}{% endif %}</span></td>
+        <td data-label="Book">{{ t.title }}</td>
+        <td data-label="Due" class="muted">{{ t.due_date }}</td>
+        <td data-label="Fine now">{% if t.fine %}₱{{ t.fine }}{% else %}—{% endif %}</td>
+        <td data-label="Status"><span class="tag {{ t.status }}">{{ t.status }}</span></td>
+        <td data-label="">
+          <form method="post" action="{{ url_for('desk_return', tx_id=t.id) }}"
+                data-confirm="Check in “{{ t.title }}” from {{ t.full_name }}?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small ok">Return</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty"><b>No active loans</b>Nothing matches, or no books are on loan.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

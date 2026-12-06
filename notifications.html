@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Notifications · Library Queue System{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Notifications</h1>
+  <p>{% if session.get('role') in ('librarian','admin') %}New reservations, queue requests and cancellations from students.{% else %}Reservation updates, books issued or returned, due dates and fines.{% endif %} Items are marked as read when you open this page.</p>
+</div>
+{% for n in items %}
+<div class="notif {{ n.kind }} {{ 'is-new' if n.is_new }}">
+  <div>
+    {{ n.message }}
+    {% if n.link %}<div><a href="{{ n.link }}">{{ 'Open Service Desk' if n.link.startswith('/librarian') else 'Open My Queue' }}</a></div>{% endif %}
+  </div>
+  <div class="when">{% if n.is_new %}<span class="tag pending">New</span> {% endif %}{{ n.created_at.replace('T', ' ') }}</div>
+</div>
+{% else %}
+<div class="card"><div class="empty" style="text-align:center;padding:24px;color:var(--muted)">
+  <b style="display:block;color:var(--ink);font-family:var(--serif);font-size:16px">You are all caught up</b>
+  New notices will appear here.</div></div>
+{% endfor %}
+{% endblock %}
